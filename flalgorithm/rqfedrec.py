@@ -335,58 +335,64 @@ class RQFedRec(object):
         return self.epoch_i % self.meta_upload_interval == 0
 
     def build_code_cooccurrence_graph(self):
-        """R2：按码级分层的用户-码二部图，前缀匹配判语义邻居，并做 2 级跳转。
+        """R2：按码级分层的用户-码二部图，共享前缀判语义邻居，并做多级跳转。
 
-        RQ-VQ 是残差式的，第 h 级的码脱离前 h-1 级没有语义，所以邻居判定必须是
-        "共享前缀长度 >= 阈值"，而不是"任意共享某个码"。
-        高隐私用户（H_u < 阈值）用自适应阈值 min(sem_threshold, H_u)，避免被完全孤立。
+        层级怎么用：
+          - 第 h 级码是 h-1 级残差上的细化，所以"共享前缀长度"就是语义亲密度；
+          - 1 跳（细）：共享 `min(sem_threshold, H_u)` 级前缀，即最细的、有意义的语义簇；
+          - 2 跳（粗）：共享 `1 跳层级 - 1` 级前缀，即更粗一层的语义簇，剔除自己与 1 跳成员。
+            这正是文档"多级跳转 / 从码邻居对应的其他用户聚合"：由细到粗逐层扩圈。
 
-        2 级跳转对应文档"多级跳转 / 从码邻居对应的其他用户聚合"：
-        一级邻居 v 的邻居（去掉自己与一级邻居）构成二级语义邻居。
+        高隐私用户（H_u 小）和细粒度下孤立用户：逐级回退，直到找到邻居为止，
+        避免 40% 的高隐私用户被完全孤立。
         """
         gid_codes, buckets = {}, {}
         for i in range(self.client_num):
             for uid, codes in self.client_user_codes[i].items():
                 gid = self.user_offset[i] + uid
                 gid_codes[gid] = codes
-                th = min(self.sem_threshold, len(codes))
-                key = (th, tuple(int(c) for c in codes[:th]))
-                buckets.setdefault(key, []).append(gid)
+                for lv in range(1, len(codes) + 1):
+                    buckets.setdefault((lv, tuple(int(c) for c in codes[:lv])), []).append(gid)
 
-        # 一级语义邻居
-        first = {}
+        first, second = {}, {}
+        n1 = n2 = isolated = 0
+
         for gid, codes in gid_codes.items():
-            th = min(self.sem_threshold, len(codes))
-            key = (th, tuple(int(c) for c in codes[:th]))
-            cand = [g for g in buckets[key] if g != gid]
-            if len(cand) > self.max_neighbors:
-                rng = np.random.default_rng(gid)
-                cand = list(rng.choice(cand, self.max_neighbors, replace=False))
-            first[gid] = cand
+            level = min(self.sem_threshold, len(codes))
 
-        # 二级跳转
-        second = {}
-        for gid, nbrs in first.items():
-            s = set()
-            for v in nbrs:
-                s.update(first.get(v, ()))
-            s.discard(gid)
-            s.difference_update(nbrs)
-            if len(s) > self.max_neighbors:
-                s = set(sorted(s)[:self.max_neighbors])
-            second[gid] = sorted(s)
+            # ---- 1 跳：细粒度，逐级回退 ----
+            cand, used_level = [], level
+            while used_level >= 1 and not cand:
+                key = (used_level, tuple(int(c) for c in codes[:used_level]))
+                cand = [g for g in buckets.get(key, []) if g != gid]
+                if len(cand) > self.max_neighbors:
+                    rng = np.random.default_rng(gid * 131 + used_level)
+                    cand = list(rng.choice(cand, self.max_neighbors, replace=False))
+                if not cand:
+                    used_level -= 1
+            first[gid] = cand
+            n1 += len(cand)
+            if not cand:
+                isolated += 1
+
+            # ---- 2 跳：粗一级前缀，去掉自己与 1 跳 ----
+            coarser = []
+            if used_level > 1:
+                key = (used_level - 1, tuple(int(c) for c in codes[:used_level - 1]))
+                first_set = set(cand)
+                coarser = [g for g in buckets.get(key, []) if g != gid and g not in first_set]
+                if len(coarser) > self.max_neighbors:
+                    rng = np.random.default_rng(gid * 977 + used_level)
+                    coarser = list(rng.choice(coarser, self.max_neighbors, replace=False))
+            second[gid] = coarser
+            n2 += len(coarser)
 
         self.semantic_neighbors = []
-        n1 = n2 = isolated = 0
         for i in range(self.client_num):
             d = {}
             for uid in self.client_user_codes[i]:
                 gid = self.user_offset[i] + uid
-                f, s = first.get(gid, []), second.get(gid, [])
-                d[uid] = {'first': f, 'second': s}
-                n1 += len(f)
-                n2 += len(s)
-                isolated += int(len(f) == 0)
+                d[uid] = {'first': first.get(gid, []), 'second': second.get(gid, [])}
             self.semantic_neighbors.append(d)
 
         total = max(len(gid_codes), 1)
