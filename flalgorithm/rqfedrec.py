@@ -313,10 +313,11 @@ class RQFedRec(object):
             self.client_model[i].load_state_dict(private_state, strict=False)
 
     def _should_sync_codebook(self):
-        """本轮是否上传码本。
+        """本轮是否上传/聚合**用户码本**。
 
-        结构细节（一)(3)："用户上传的是码序列，而非码本"。
-        因此只在预热期（语义对齐）和周期性对齐时上传码本，稳态阶段只传码序列。
+        只针对用户码本：那是"语义对齐"用的，稳态可以由元梯度维护，不必每轮传。
+        物品码本是模型本体（每轮 download 都会用它重建物品 embedding），
+        必须每轮聚合，否则物品表示会被冻住，训练直接失效。
         """
         if not self.use_codebook_agg:
             return False
@@ -646,11 +647,12 @@ class RQFedRec(object):
             self.client_user_codes.append(per_user)
 
             upload['user_cb'].append([c.weight.detach().clone() for c in model.user_codebook] if sync_cb else None)
-            upload['item_cb'].append([c.weight.detach().clone() for c in model.item_codebook] if sync_cb else None)
+            # 物品码本每轮都传：它是模型本体，download 时要用它重建物品 embedding
+            upload['item_cb'].append([c.weight.detach().clone() for c in model.item_codebook])
             upload['n_users'].append(model.num_users_local)
+            bits_cb += self.sid_length * self.cluster_num * self.latent_dim * 32
             if sync_cb:
-                bits_cb += (self.user_sid_length * self.user_cluster_num
-                            + self.sid_length * self.cluster_num) * self.latent_dim * 32
+                bits_cb += self.user_sid_length * self.user_cluster_num * self.latent_dim * 32
 
             # 增量上传：只发本轮的"新物品" token（服务器只看到哈希，看不到物品 ID）
             items = set(np.nonzero(self.dataset_list[i].trainset.any(axis=0))[0].tolist())
@@ -746,46 +748,46 @@ class RQFedRec(object):
         if not idx:
             idx = list(range(self.client_num))
 
-        if upload['user_cb'][0] is None:
-            self.logger.info("本轮只传码序列，码本不同步（semantic alignment 仅在预热/周期轮）")
-            return
-
+        sync_user_cb = upload['user_cb'][0] is not None
         total_users = sum(upload['n_users'][i] for i in idx)
 
-        for h in range(self.user_sid_length):
-            ref = self.server_model.user_codebook[h].weight.detach()
-            aligned, weights = [], []
-            for i in idx:
-                local = upload['user_cb'][i][h].to(self.device)
-                if self.codebook_match:
-                    order = self._hungarian_match(local, ref)
-                    tmp = torch.zeros_like(local)
-                    tmp[order] = local
-                    local = tmp
-                aligned.append(local)
-                weights.append(upload['n_users'][i] / max(total_users, 1))
+        if sync_user_cb:
+            for h in range(self.user_sid_length):
+                ref = self.server_model.user_codebook[h].weight.detach()
+                aligned, weights = [], []
+                for i in idx:
+                    local = upload['user_cb'][i][h].to(self.device)
+                    if self.codebook_match:
+                        order = self._hungarian_match(local, ref)
+                        tmp = torch.zeros_like(local)
+                        tmp[order] = local
+                        local = tmp
+                    aligned.append(local)
+                    weights.append(upload['n_users'][i] / max(total_users, 1))
 
-            stacked = torch.stack(aligned, dim=0)                       # [n, K, d]
-            w = torch.tensor(weights, device=self.device)
-            w = w / w.sum()
-            n = len(idx)
-            c = max(1, int(n * self.trim_ratio))
-            trimmed_possible = self.use_trim and n - 2 * c >= 1
+                stacked = torch.stack(aligned, dim=0)                   # [n, K, d]
+                w = torch.tensor(weights, device=self.device)
+                w = w / w.sum()
+                n = len(idx)
+                c = max(1, int(n * self.trim_ratio))
+                trimmed_possible = self.use_trim and n - 2 * c >= 1
 
-            if trimmed_possible and self.trim_mode == 'dim':
-                # 文档原文：每个参数维度去掉最大 / 最小的 c 个值，剩余取平均（等权）
-                sorted_t, _ = torch.sort(stacked, dim=0)
-                agg = sorted_t[c:n - c].mean(dim=0)
-            elif trimmed_possible:
-                # 客户端级裁剪：按与中位码本的距离剔掉最偏离的两端，剩余按用户数加权平均
-                med = stacked.median(dim=0).values
-                dev = (stacked - med).pow(2).sum(dim=(1, 2))
-                keep = torch.argsort(dev)[c:n - c]
-                ws = w[keep]
-                agg = (stacked[keep] * (ws / ws.sum()).view(-1, 1, 1)).sum(dim=0)
-            else:
-                agg = (stacked * w.view(-1, 1, 1)).sum(dim=0)
-            self.server_model.user_codebook[h].weight.data.copy_(agg)
+                if trimmed_possible and self.trim_mode == 'dim':
+                    # 文档原文：每个参数维度去掉最大 / 最小的 c 个值，剩余取平均（等权）
+                    sorted_t, _ = torch.sort(stacked, dim=0)
+                    agg = sorted_t[c:n - c].mean(dim=0)
+                elif trimmed_possible:
+                    # 客户端级裁剪：按与中位码本的距离剔掉最偏离的两端，剩余按用户数加权平均
+                    med = stacked.median(dim=0).values
+                    dev = (stacked - med).pow(2).sum(dim=(1, 2))
+                    keep = torch.argsort(dev)[c:n - c]
+                    ws = w[keep]
+                    agg = (stacked[keep] * (ws / ws.sum()).view(-1, 1, 1)).sum(dim=0)
+                else:
+                    agg = (stacked * w.view(-1, 1, 1)).sum(dim=0)
+                self.server_model.user_codebook[h].weight.data.copy_(agg)
+        else:
+            self.logger.info("本轮不同步用户码本（稳态只传码序列 + 元梯度）")
 
         # 物品码本：只做一次等权平均（不做簇对齐 / 裁剪）。
         # 物品码本本身由服务器侧的 SID 刷新负责语义，跨客户端只是把它往各客户端蒸馏后的
@@ -955,7 +957,8 @@ class RQFedRec(object):
 
             accepted, kls = self.detect_anomalies()
 
-            if self.use_codebook_agg:
+            # 物品码本每轮都要聚合（模型本体）；用户码本只在 sync 轮聚合
+            if self.use_item_codebook_agg or self.use_codebook_agg:
                 self.aggregate_codebooks(upload, accepted)
             self.aggregate_meta(upload, accepted)
             self.apply_trimmed_mean_guard()
