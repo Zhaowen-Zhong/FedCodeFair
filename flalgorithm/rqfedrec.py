@@ -867,7 +867,7 @@ class RQFedRec(object):
 
     # ------------------------------------------------------------------ 评测
     def _evaluate(self, split):
-        predictions, labels, group_ids = [], [], []
+        predictions, labels, group_ids, degrees = [], [], [], []
         attrs = self.user_attrs
         for i in range(self.client_num):
             model = self.client_model[i]
@@ -889,6 +889,7 @@ class RQFedRec(object):
                 prediction = custom_topk(scores, k=max(self.recall_k, 20))[1].cpu().numpy()
                 predictions.append(prediction)
                 labels.append(label_split[user])
+                degrees.append(int(self.dataset_list[i].trainset[user].sum()))
                 if attrs is not None:
                     group_ids.append(self.user_offset[i] + user)
 
@@ -900,6 +901,22 @@ class RQFedRec(object):
         # R25：多样性代理（top-k 去重率）+ 码熵可解释性信号
         out['diversity@k'] = float(np.mean(
             [len(set(p[:self.recall_k].tolist())) / max(self.recall_k, 1) for p in predictions]))
+        # 按交互数分桶（稀疏 -> 活跃），用来判断语义邻居到底帮了谁
+        if len(degrees) > 8:
+            arr = np.asarray(degrees, dtype=float)
+            qs = np.quantile(arr, [0.25, 0.5, 0.75])
+            names = ['Q1_sparse', 'Q2', 'Q3', 'Q4_dense']
+            bucket = np.digitize(arr, qs)
+            deg_out = {}
+            for b, nm in enumerate(names):
+                idxs = np.nonzero(bucket == b)[0].tolist()
+                if len(idxs) < 3:
+                    continue
+                _, rc, _, _, nd = calculate_all([labels[i] for i in idxs],
+                                                [predictions[i] for i in idxs],
+                                                [self.recall_k, 10])
+                deg_out[nm] = {'n': len(idxs), 'recall10': float(rc[1]), 'ndcg10': float(nd[1])}
+            out['degree_buckets'] = deg_out
         if attrs is not None:
             out['group'] = group_fairness(labels, predictions, group_ids, attrs, self.recall_k)
         return out
@@ -1000,9 +1017,11 @@ class RQFedRec(object):
 
         test_metric = self.evaluate_test()
         self.logger.info(f"[test] " + ", ".join(
-            f"{k}: {v}" for k, v in test_metric.items() if k != 'group'))
+            f"{k}: {v}" for k, v in test_metric.items() if k not in ('group', 'degree_buckets')))
         if 'group' in test_metric:
             self.logger.info(f"[test group fairness] {test_metric['group']}")
+        if 'degree_buckets' in test_metric:
+            self.logger.info(f"[test degree buckets] {test_metric['degree_buckets']}")
 
         # R21 冷启动
         if getattr(self, 'cold_start_eval', True):

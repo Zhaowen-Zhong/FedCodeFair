@@ -47,6 +47,8 @@ class RQFedRec(BasicModel):
         self.BCEloss = nn.BCELoss()
         self.MSEloss = nn.MSELoss()
 
+        # 语义邻居的注入位置：bias=加到用户表示（默认）; cl=只用于对比学习; none=不注入
+        self.sem_inject_mode = config.get('sem_inject_mode', fallback='bias')
         # 双通道 / 三路聚合相关
         self.beta0 = config.getfloat('beta0', fallback=1.0)   # 行为邻居基础权重
         self.gamma0 = config.getfloat('gamma0', fallback=1.0)  # 语义邻居基础权重
@@ -252,9 +254,10 @@ class RQFedRec(BasicModel):
                            + self.gamma[gids].unsqueeze(1) * e2[users_local])
 
         if self.sem_bias is not None:
-            out = (out
-                   + self.lam_beh[gids].unsqueeze(1) * self.beh_bias[gids]
-                   + self.lam_sem[gids].unsqueeze(1) * self.sem_bias[gids])
+            out = out + self.lam_beh[gids].unsqueeze(1) * self.beh_bias[gids]
+            # 语义邻居可以只走对比学习（sem_inject_mode=cl），不直接改打分用的表示
+            if self.sem_inject_mode == 'bias':
+                out = out + self.lam_sem[gids].unsqueeze(1) * self.sem_bias[gids]
         return out
 
     def global_ids(self, users):
