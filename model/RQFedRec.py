@@ -139,20 +139,22 @@ class RQFedRec(BasicModel):
         self._cache_grad = False
 
     def invalidate_layers(self):
-        """codebook / item embedding 变了以后，上一层缓存失效。"""
-        self._layer_cache = None
+        """保留接口：现在不做层缓存，调用是空操作（防止外部代码报错）。"""
+        return None
 
     def _propagate(self):
         """用户侧 2 跳 LightGCN++ 传播，返回 (e1, e2)，形状均为 [n_local, d]。
 
         e1 = A @ E_item                —— 一跳：用户聚合交互过的物品
         e2 = A @ (A^T @ E_user)        —— 两跳：用户 → 物品 → 相邻用户
+
+        注意：这里**不做跨前向的缓存**。teacher / VQ / 元学习是三次独立的反向，
+        如果复用同一张计算图，第二次 backward 会报
+        "Trying to backward through the graph a second time"。
+        传播本身只有几次 [n_local, N] × [N, d] 的小矩阵乘，重算的代价可以忽略。
         """
         if self.hist is None:
             return None
-        want_grad = torch.is_grad_enabled()
-        if self._layer_cache is not None and self._cache_grad == want_grad:
-            return self._layer_cache
         item_emb = self.embedding_item.weight
         e1 = torch.matmul(self.hist, item_emb)
         if self.gcn_layers >= 2:
@@ -161,9 +163,6 @@ class RQFedRec(BasicModel):
             e2 = torch.matmul(self.hist, torch.matmul(self.hist.t(), e0))
         else:
             e2 = torch.zeros_like(e1)
-        # 梯度态与缓存态必须一致才复用：no_grad 下算出的张量没有计算图，不能给训练用
-        self._layer_cache = (e1, e2)
-        self._cache_grad = want_grad
         return e1, e2
 
     def _layer_weights(self, entropy):
