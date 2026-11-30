@@ -234,11 +234,15 @@ class RQFedRec(object):
                 torch.optim.Adam(params=model.parameters(), lr=self.lr, weight_decay=self.weight_decay))
 
         # 用户码本的本地优化器（VQ 目标）：只更新用户码本
-        self.student_optimizer = []
+        self.vq_optimizer = []
         for i in range(self.client_num):
-            self.student_optimizer.append(
+            self.vq_optimizer.append(
                 torch.optim.Adam(params=self.client_model[i].user_codebook.parameters(),
                                  lr=self.lr, weight_decay=self.weight_decay))
+        # student（物品码本蒸馏）沿用独立优化器，和 teacher 分开，保持与原实现一致
+        self.student_optimizer = [
+            torch.optim.Adam(params=m.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+            for m in self.client_model]
 
         self.server_model = get_model(model_dict, self.dataset_list[0],
                                       num_users_global=self.num_users_global, user_offset=0)
@@ -565,11 +569,10 @@ class RQFedRec(object):
 
                 # 2. 用户码本 VQ（联邦 k-means 的本地一步）——只在要同步码本的轮次做
                 if self._should_sync_codebook():
-                    self.teacher_optimizer[i].zero_grad()   # 清掉上一轮残留梯度，避免和 VQ 目标混在一起
-                    self.student_optimizer[i].zero_grad()
+                    self.vq_optimizer[i].zero_grad()
                     vq_loss, _ = model.user_quant_loss()
                     vq_loss.backward()
-                    self.student_optimizer[i].step()
+                    self.vq_optimizer[i].step()
 
                 # 3. 物品码本蒸馏
                 for _ in range(self.student_epoch):
@@ -578,9 +581,9 @@ class RQFedRec(object):
                         batch_items = batch_items.to(self.device)
                         batch_ratings = batch_ratings.to(self.device)
                         s_loss = model.student_loss(batch_users, batch_items, batch_ratings)
-                        self.teacher_optimizer[i].zero_grad()
+                        self.student_optimizer[i].zero_grad()
                         s_loss.backward()
-                        self.teacher_optimizer[i].step()
+                        self.student_optimizer[i].step()
 
             # 4. 元学习内循环（按用户级支持集/查询集）——只在要上传元梯度的轮次做
             if self._should_upload_meta() and (self.epoch_i % self.meta_interval == 0):
@@ -987,10 +990,11 @@ class RQFedRec(object):
                 self.logger.info(f"Skip early stop before warm epoch {self.sid_update_interval}.")
                 continue
 
+            # 模型选择口径与原实现对齐：按 valid Recall@10 选最优（索引 1 = @10，索引 0 = @20）
             if not self.early_stopper.is_continuable(
-                    self.client_model, valid_metric['recall@k'][0], all_accuracy=valid_metric):
+                    self.client_model, valid_metric['recall@k'][1], all_accuracy=valid_metric):
                 self.logger.info(f'early stop at epoch {epoch_i}')
-                self.logger.info(f"validation: best recall: {self.early_stopper.best_accuracy}")
+                self.logger.info(f"validation: best recall@10: {self.early_stopper.best_accuracy}")
                 self.client_model = self.early_stopper.model_load(self.client_model)
                 break
 
