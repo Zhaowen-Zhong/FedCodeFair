@@ -79,8 +79,18 @@ RQ-VQ 是残差的，第 h 级码脱离前 h-1 级没有语义。所以：
 | R3 Trimmed-Mean | 同上 + `apply_trimmed_mean_guard()` | `trim_mode=dim` 为文档原文逐维去两端；`client` 为客户端级剔除后加权 |
 | R5 行为邻居 | `match_behavior_neighbors()` + `encrypt_ids()` | blake2b token 盲匹配，只传新增物品 |
 | R6 KL 异常检测 | `detect_anomalies()` | 码分布 KL + 拉普拉斯平滑，超阈值不进聚合 |
-| R7 元梯度聚合 | `run_meta()` → `aggregate_meta()` | 客户端算对用户码本的元梯度，LDP 后上传，服务器外循环更新 |
+| R7 元梯度聚合 | `run_meta()` → `aggregate_meta()` | 客户端算对用户码本的元梯度，LDP 后上传，服务器外循环更新；**周期性上传**（`meta_upload_interval`） |
 | R8 广播 | `client_download()` | 物品码本 + 用户码本 + SID + 匿名邻居表示 |
+
+### 通信节奏（对应结构细节（一)(3)"上传的是码序列，而非码本"）
+
+| 内容 | 频率 | 开关 |
+|---|---|---|
+| 用户码序列 + 加密 token | 每轮 | 始终 |
+| 码本（物品 + 用户） | 预热 5 轮 + 每 20 轮对齐一次 | `codebook_warmup` / `codebook_sync_interval` |
+| 元梯度 | 每 5 轮 | `meta_upload_interval` |
+
+`comm_log` 只统计当轮真实上传的比特，所以报出来的是**平均每轮**通信量，不会被"码本每轮都传"虚增。
 
 ---
 
@@ -134,8 +144,22 @@ python -m entry.rqfedrec --config=config/ml100k/rqfedrec_fedcodefair.ini
 消融开关：`use_meta / use_graph / use_behavior / use_privacy / use_trim / use_cl / use_fair / use_kl / use_codebook_agg / use_entropy_weight / use_item_codebook_agg`，
 外加 `gcn_layers=0`（w/o GCN，退化 MF）。
 
-## 8. 还没做
+## 8. 逐条核对结果（35 项）
 
-- Gowalla / Amazon-Book / ML-1M 的数据切分与预训练物品向量；
-- 基线复现与投毒攻击脚本；
-- H / K / K_u / ε / τ 的网格实验。
+用 `_analysis/verify_requirements.py` 对代码做特征级核对，结果 **35/35 命中**：
+
+- 服务器侧 12 项：码本聚合、簇对齐、Trimmed-Mean、码共现图、前缀匹配、2 级跳转、码重建匿名邻居、
+  加密物品匹配、KL 异常、元梯度聚合、广播、H_u 自适应阈值
+- 客户端侧 15 项：LightGCN++ 传播、对称归一化、码熵层权重、RQ-VQ、H_u、双通道注入、稀疏度 λ、
+  元学习内循环、松弛+再量化、支持/查询集、双视图 CL、输出层公平、表示层公平、LDP、码本按需上传
+- 评测 8 项：@20 指标、群体公平、通信统计、冷启动、多样性、再量化损失、异常率、敏感属性隔离
+
+## 9. 还没做的（实验/分析层，不影响跑通与主表）
+
+1. **码熵驱动的"多样性调节"机制**：现在只有多样性指标，没有按熵调节推荐输出的机制。
+2. **个性化指标"群体码空间自由度比值"**：文档定义较模糊，需要先确定比值口径。
+3. **"码分布熵与推荐多样性的相关性"**：两个量都已在日志里，相关系数可离线算，未内联。
+4. **投毒攻击脚本**：KL 检测已实现，但没有注入恶意客户端的攻击实验脚本。
+
+另有数据集侧：Gowalla / Amazon-Book / ML-1M 的切分与 1536 维物品向量尚未准备；
+基线复现与 H / K / K_u / ε / τ 的网格实验也未开始。

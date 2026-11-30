@@ -166,6 +166,12 @@ class RQFedRec(object):
         self.meta_temperature = config.getfloat("train", "meta_temperature", fallback=1.0)
         self.meta_support_size = config.getint("train", "meta_support_size", fallback=5)
         self.meta_interval = config.getint("train", "meta_interval", fallback=1)
+        self.meta_upload_interval = config.getint("train", "meta_upload_interval", fallback=5)
+
+        # 码本同步节奏：结构细节（一)(3) 明确"用户上传的是码序列，而非码本"，
+        # 所以码本只在预热期与周期性对齐时上传，稳态阶段只传码序列 + 周期性元梯度。
+        self.codebook_warmup = config.getint("train", "codebook_warmup", fallback=5)
+        self.codebook_sync_interval = config.getint("train", "codebook_sync_interval", fallback=20)
 
         # 码共现图 / 双通道
         self.sem_threshold = config.getint("train", "sem_threshold", fallback=2)
@@ -305,6 +311,28 @@ class RQFedRec(object):
         for i in range(self.client_num):
             private_state = {k: self.server_model.state_dict()[k] for k in self.download_paramname}
             self.client_model[i].load_state_dict(private_state, strict=False)
+
+    def _should_sync_codebook(self):
+        """本轮是否上传码本。
+
+        结构细节（一)(3)："用户上传的是码序列，而非码本"。
+        因此只在预热期（语义对齐）和周期性对齐时上传码本，稳态阶段只传码序列。
+        """
+        if not self.use_codebook_agg:
+            return False
+        if self.epoch_i < self.codebook_warmup:
+            return True
+        if self.codebook_sync_interval <= 0:
+            return False
+        return self.epoch_i % self.codebook_sync_interval == 0
+
+    def _should_upload_meta(self):
+        """本轮是否上传元梯度（周期性上传，降低平均通信量）。"""
+        if not self.use_meta:
+            return False
+        if self.meta_upload_interval <= 0:
+            return True
+        return self.epoch_i % self.meta_upload_interval == 0
 
     def build_code_cooccurrence_graph(self):
         """R2：按码级分层的用户-码二部图，前缀匹配判语义邻居，并做 2 级跳转。
@@ -508,6 +536,9 @@ class RQFedRec(object):
                             with torch.no_grad():
                                 uc = user_codes[uniq]
                                 view2 = model.code_embedding(uc)
+                                if model.sem_bias is not None:
+                                    # 语义相关视图：叠加服务器分发的匿名语义邻居嵌入作正样本
+                                    view2 = view2 + model.sem_bias[model.global_ids(uniq)]
                             pos_mask = (groups[uniq].unsqueeze(0) == groups[uniq].unsqueeze(1)).float()
                             cl = model.contrastive_loss(view1, view2, pos_mask=pos_mask)
                             total_loss = total_loss + self.cl_weight * cl
@@ -525,12 +556,13 @@ class RQFedRec(object):
                         total_loss.backward()
                         self.teacher_optimizer[i].step()
 
-                # 2. 用户码本 VQ（联邦 k-means 的本地一步）
-                self.teacher_optimizer[i].zero_grad()   # 清掉上一轮残留梯度，避免和 VQ 目标混在一起
-                self.student_optimizer[i].zero_grad()
-                vq_loss, _ = model.user_quant_loss()
-                vq_loss.backward()
-                self.student_optimizer[i].step()
+                # 2. 用户码本 VQ（联邦 k-means 的本地一步）——只在要同步码本的轮次做
+                if self._should_sync_codebook():
+                    self.teacher_optimizer[i].zero_grad()   # 清掉上一轮残留梯度，避免和 VQ 目标混在一起
+                    self.student_optimizer[i].zero_grad()
+                    vq_loss, _ = model.user_quant_loss()
+                    vq_loss.backward()
+                    self.student_optimizer[i].step()
 
                 # 3. 物品码本蒸馏
                 for _ in range(self.student_epoch):
@@ -543,9 +575,11 @@ class RQFedRec(object):
                         s_loss.backward()
                         self.teacher_optimizer[i].step()
 
-            # 4. 元学习内循环（按用户级支持集/查询集）
-            if self.use_meta and (self.epoch_i % self.meta_interval == 0):
+            # 4. 元学习内循环（按用户级支持集/查询集）——只在要上传元梯度的轮次做
+            if self._should_upload_meta() and (self.epoch_i % self.meta_interval == 0):
                 self.meta_grads[i] = self.run_meta(i)
+            else:
+                self.meta_grads[i] = None
 
     def run_meta(self, i):
         """R15/R16：对客户端 i 的每个本地用户做支持集适应 -> 查询集元梯度。"""
@@ -590,6 +624,8 @@ class RQFedRec(object):
         upload = {'user_cb': [], 'item_cb': [], 'meta': [], 'n_users': [], 'tokens': []}
 
         bits_codes = bits_cb = bits_meta = bits_token = 0
+        sync_cb = self._should_sync_codebook()
+        upload_meta = self._should_upload_meta()
 
         for i in range(self.client_num):
             model = self.client_model[i]
@@ -603,11 +639,12 @@ class RQFedRec(object):
                 bits_codes += int(hu) * math.ceil(math.log2(max(self.user_cluster_num, 2)))
             self.client_user_codes.append(per_user)
 
-            upload['user_cb'].append([c.weight.detach().clone() for c in model.user_codebook])
-            upload['item_cb'].append([c.weight.detach().clone() for c in model.item_codebook])
+            upload['user_cb'].append([c.weight.detach().clone() for c in model.user_codebook] if sync_cb else None)
+            upload['item_cb'].append([c.weight.detach().clone() for c in model.item_codebook] if sync_cb else None)
             upload['n_users'].append(model.num_users_local)
-            bits_cb += (self.user_sid_length * self.user_cluster_num + self.sid_length * self.cluster_num) \
-                * self.latent_dim * 32
+            if sync_cb:
+                bits_cb += (self.user_sid_length * self.user_cluster_num
+                            + self.sid_length * self.cluster_num) * self.latent_dim * 32
 
             # 增量上传：只发本轮的"新物品" token（服务器只看到哈希，看不到物品 ID）
             items = set(np.nonzero(self.dataset_list[i].trainset.any(axis=0))[0].tolist())
@@ -621,8 +658,8 @@ class RQFedRec(object):
             self.pending_tokens.append(new_tokens)
             bits_token += len(new_tokens) * 64
 
-            # 元梯度 + LDP
-            if self.use_meta and self.meta_grads[i] is not None:
+            # 元梯度 + LDP（周期性上传）
+            if upload_meta and self.meta_grads[i] is not None:
                 grads = [g.detach() for g in self.meta_grads[i]]
                 if self.use_privacy:
                     grads = ldp_noise(grads, self.ldp_epsilon, self.ldp_clip)
@@ -702,6 +739,10 @@ class RQFedRec(object):
         idx = [i for i in range(self.client_num) if accepted[i]]
         if not idx:
             idx = list(range(self.client_num))
+
+        if upload['user_cb'][0] is None:
+            self.logger.info("本轮只传码序列，码本不同步（semantic alignment 仅在预热/周期轮）")
+            return
 
         total_users = sum(upload['n_users'][i] for i in idx)
 
