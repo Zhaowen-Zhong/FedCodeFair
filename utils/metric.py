@@ -72,3 +72,40 @@ def calculate_all(test_truth_list, test_prediction_list, topk):
     mrrs = calculate_mrr(test_truth_list, test_prediction_list, topk)
     ndcgs = calculate_ndcg(test_truth_list, test_prediction_list, topk)
     return precisions, recalls, f1_scores, mrrs, ndcgs
+
+
+def group_fairness(test_truth_list, test_prediction_list, global_user_ids, attrs, k):
+    """R23：群体公平性（敏感属性只在评测路径使用）。
+
+    对每个敏感属性，按属性值分组算 Recall@k / NDCG@k，并给出最大组间差距。
+    """
+    result = {}
+    for attr in ('gender', 'age_group', 'occupation'):
+        vals_all = attrs.get(attr)
+        if vals_all is None:
+            continue
+        vals = [vals_all[gid] for gid in global_user_ids]
+        per_group = {}
+        for v in sorted(set(vals), key=str):
+            idxs = [i for i, x in enumerate(vals) if x == v]
+            if len(idxs) < 2:
+                continue
+            truth = [test_truth_list[i] for i in idxs]
+            pred = [test_prediction_list[i] for i in idxs]
+            _, recalls, _, _, ndcgs = calculate_all(truth, pred, [k])
+            per_group[str(v)] = {
+                'n': len(idxs),
+                'recall': float(recalls[0]),
+                'ndcg': float(ndcgs[0]),
+            }
+        if not per_group:
+            continue
+        rs = [g['recall'] for g in per_group.values()]
+        ns = [g['ndcg'] for g in per_group.values()]
+        result[attr] = {
+            'groups': per_group,
+            'recall_gap': float(max(rs) - min(rs)),
+            'ndcg_gap': float(max(ns) - min(ns)),
+            'recall_std': float(np.std(rs)),
+        }
+    return result

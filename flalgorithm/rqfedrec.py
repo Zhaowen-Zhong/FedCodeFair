@@ -1,4 +1,29 @@
+"""FedCodeFair-B 的联邦编排层（服务器 + 客户端）。
+
+一轮的完整流程（对应 B 版 3.2 与结构细节（1)(2)(3)）：
+
+服务器广播：全局码本（物品码本 + 用户码本）、物品 SID、匿名邻居嵌入
+客户端：
+  1. 本地 MF 编码，得到用户 / 物品表示
+  2. 用户表示 RQ-VQ 量化成 H 级用户码（R10）
+  3. 上传：用户码序列（前 H_u 级）+ 本地码本 + 新增物品的加密 ID + LDP 加噪的元梯度
+  4. 元学习内循环：支持集 k 步适应、查询集评估、元梯度（R15/R16）
+  5. 双通道注入（行为 + 语义）+ 码熵驱动的 α/β/γ（R13/R14）
+  6. 双视图对比学习（R17）
+  7. 双层公平（R18/R19）、码级隐私（R12）
+服务器：
+  1. 码分布 KL 异常检测 + 剔恶（R6）
+  2. 码本簇对齐 + 加权聚合（R1）
+  3. Trimmed-Mean 鲁棒聚合（R3）
+  4. 元梯度聚合 + 外循环更新全局码本（R7）
+  5. 码共现图（按码级分层、前缀匹配）→ 语义邻居（R2）
+  6. 加密物品 ID 匹配 → 行为邻居（R5）
+  7. 用码重建匿名邻居嵌入并广播（R4/R8）
+"""
+
+import math
 import os
+import random
 import time
 
 import numpy as np
@@ -8,6 +33,8 @@ from torch.utils.data import DataLoader
 from utils.logger import *
 from utils.metric import *
 from utils.utils import *
+from utils.privacy import encrypt_ids, ldp_noise
+from utils.fairness import output_fair_weights
 
 
 class RQFedRec(object):
@@ -21,6 +48,7 @@ class RQFedRec(object):
         self.build_model(config)
         self.build_global_config(config)
 
+    # ------------------------------------------------------------------ 基础设施
     def build_logger(self, config):
         exp_name = config.get("exp", "name")
         exp_output = config.get("exp", "output")
@@ -32,36 +60,75 @@ class RQFedRec(object):
         self.client_model_path = self.exp_save_name + '/clients/'
         os.mkdir(self.client_model_path)
 
+    # ------------------------------------------------------------------ 数据
     def build_dataset(self, config):
         dataset_dict = config['dataset']
         batch_size = config.getint("train", "batch_size")
 
         self.client_num = config.getint("dataset", "client_num")
-        self.cluster_num = config.getint("train", "cluster_num")
-        self.sid_length = config.getint("model", "sid_length")
+        self.cluster_num = config.getint("train", "cluster_num")           # 物品码本大小 K
+        self.sid_length = config.getint("model", "sid_length")             # 物品码级数 H
+        self.user_cluster_num = config.getint("train", "user_cluster_num", fallback=64)  # 用户码本 K_u
+        self.user_sid_length = config.getint("model", "user_sid_length", fallback=self.sid_length)
         self.initial_sid = config.get("train", "initial_sid", fallback="semantic")
 
         self.dataset_list = get_split_dataset(dataset_dict, self.client_num)
-        self.loader_list = [DataLoader(dataset, batch_size=batch_size, num_workers=0, shuffle=True) for dataset in self.dataset_list]
+        self.loader_list = [DataLoader(dataset, batch_size=batch_size, num_workers=0, shuffle=True)
+                            for dataset in self.dataset_list]
+
+        # 全局用户 ID 映射：客户端 i 覆盖 [user_offset[i], user_offset[i] + n_i)
+        self.user_offset = [d.user_offset for d in self.dataset_list]
+        self.num_users_global = sum(d.user_num for d in self.dataset_list)
+        self.logger.info(f"Global user id map built: {self.num_users_global} users over {self.client_num} clients")
+
         self.generate_codebook(dataset_dict)
+        self.load_user_attrs(dataset_dict)
 
     def fit_codebook(self, residual):
         size_min = min(len(residual) // (self.cluster_num * 2), 50)
         size_max = size_min * 4
 
-        from k_means_constrained import KMeansConstrained
+        try:
+            from k_means_constrained import KMeansConstrained
+            clf = KMeansConstrained(n_clusters=self.cluster_num, size_min=size_min, size_max=size_max,
+                                    max_iter=10, n_init=10, n_jobs=1, verbose=False, random_state=42)
+            clf.fit(residual)
+            return clf.labels_, clf.cluster_centers_
+        except ImportError:
+            try:
+                # 无 k_means_constrained 时退化为标准 k-means
+                from sklearn.cluster import KMeans
+                clf = KMeans(n_clusters=self.cluster_num, max_iter=10, n_init=10, random_state=42)
+                clf.fit(residual)
+                return clf.labels_, clf.cluster_centers_
+            except ImportError:
+                return self._numpy_kmeans(residual)
 
-        clf = KMeansConstrained(n_clusters=self.cluster_num, size_min=size_min, size_max=size_max, max_iter=10, n_init=10, n_jobs=10, verbose=False, random_state=42)
-        clf.fit(residual)
-        return clf.labels_, clf.cluster_centers_
+    def _numpy_kmeans(self, residual, iters=10):
+        """纯 numpy k-means 兜底（本地无 sklearn 时也能跑通）。"""
+        rng = np.random.default_rng(42)
+        x = np.asarray(residual, dtype=np.float32)
+        n = len(x)
+        k = min(self.cluster_num, n)
+        centers = x[rng.choice(n, size=k, replace=False)].copy()
+        labels = np.zeros(n, dtype=np.int64)
+        for _ in range(iters):
+            d = ((x[:, None, :] - centers[None, :, :]) ** 2).sum(-1)
+            labels = d.argmin(1)
+            for j in range(k):
+                m = labels == j
+                if m.any():
+                    centers[j] = x[m].mean(0)
+        return labels, centers
 
     def generate_codebook(self, dataset_dict):
         dataset_path = dataset_dict['path'] + f'_{self.client_num}/'
-        residual = np.load(dataset_path + 'item_embeddings.npy')
+        residual = np.load(dataset_path + 'item_embeddings.npy').copy()
 
         if self.initial_sid == "random":
             rng = np.random.default_rng(42)
-            self.sids = torch.tensor(rng.integers(0, self.cluster_num, size=(len(residual), self.sid_length)), dtype=torch.long)
+            self.sids = torch.tensor(
+                rng.integers(0, self.cluster_num, size=(len(residual), self.sid_length)), dtype=torch.long)
             return
 
         sid = []
@@ -71,28 +138,144 @@ class RQFedRec(object):
             residual = residual - cluster_centers[labels]
         self.sids = torch.tensor(np.column_stack(sid), dtype=torch.long)
 
+    def load_user_attrs(self, dataset_dict):
+        """载入敏感属性（只用于评测，绝不进入模型 / 上传张量）。"""
+        path = dataset_dict['path'] + f'_{self.client_num}/user_attrs.json'
+        self.user_attrs = None
+        if not os.path.exists(path):
+            self.logger.info(f"{path} 不存在，群体公平指标将跳过")
+            return
+        import json
+        with open(path, 'r', encoding='utf-8') as f:
+            attrs = json.load(f)
+        self.user_attrs = attrs
+        self.logger.info(f"载入敏感属性: {list(attrs.keys())}")
+
+    # ------------------------------------------------------------------ 模型
     def build_model(self, config):
         model_dict = config['model']
+        self.latent_dim = config.getint("model", "latent_dim")
         self.early_stop_num = config.getint("train", "early_stop_num")
         self.lr = config.getfloat("train", "lr")
         self.weight_decay = config.getfloat("train", "weight_decay")
 
+        # 元学习
+        self.meta_lr = config.getfloat("train", "meta_lr", fallback=0.01)              # 内循环 lr
+        self.meta_steps = config.getint("train", "meta_steps", fallback=3)
+        self.meta_outer_lr = config.getfloat("train", "meta_outer_lr", fallback=0.01)  # 外循环（元梯度）
+        self.meta_temperature = config.getfloat("train", "meta_temperature", fallback=1.0)
+        self.meta_support_size = config.getint("train", "meta_support_size", fallback=5)
+        self.meta_interval = config.getint("train", "meta_interval", fallback=1)
+
+        # 码共现图 / 双通道
+        self.sem_threshold = config.getint("train", "sem_threshold", fallback=2)
+        self.max_neighbors = config.getint("train", "max_neighbors", fallback=20)
+        self.out_degree = config.getint("train", "out_degree", fallback=10)  # 行为邻居数
+
+        # 鲁棒聚合 / 隐私
+        self.trim_ratio = config.getfloat("train", "trim_ratio", fallback=0.1)
+        self.trim_mode = config.get("train", "trim_mode", fallback="client")  # client | dim
+        self.ldp_epsilon = config.getfloat("train", "ldp_epsilon", fallback=1.0)
+        self.ldp_clip = config.getfloat("train", "ldp_clip", fallback=1.0)
+        self.kl_threshold = config.getfloat("train", "kl_threshold", fallback=0.5)
+        self.codebook_match = config.getboolean("train", "codebook_match", fallback=True)
+        self.use_item_codebook_agg = config.getboolean("train", "use_item_codebook_agg", fallback=True)
+
+        # 公平性权重
+        self.fair_out_strength = config.getfloat("train", "fair_out_strength", fallback=1.0)
+        self.fair_rep_weight = config.getfloat("train", "fair_rep_weight", fallback=0.1)
+        self.cl_weight = config.getfloat("train", "cl_weight", fallback=0.01)
+        self.item_cl_weight = config.getfloat("train", "item_cl_weight", fallback=0.0)
+
+        # 消融开关
+        self.use_meta = config.getboolean("train", "use_meta", fallback=True)
+        self.use_graph = config.getboolean("train", "use_graph", fallback=True)        # 码共现图
+        self.use_behavior = config.getboolean("train", "use_behavior", fallback=True)  # 行为通道
+        self.use_privacy = config.getboolean("train", "use_privacy", fallback=True)    # H_u / 加密 / LDP
+        self.use_trim = config.getboolean("train", "use_trim", fallback=True)
+        self.use_cl = config.getboolean("train", "use_cl", fallback=True)
+        self.use_fair = config.getboolean("train", "use_fair", fallback=True)
+        self.use_kl = config.getboolean("train", "use_kl", fallback=True)
+        self.use_codebook_agg = config.getboolean("train", "use_codebook_agg", fallback=True)
+        self.use_entropy_weight = config.getboolean("train", "use_entropy_weight", fallback=True)
+
+        self.logger.info(
+            f"消融开关: Meta={self.use_meta}, Graph={self.use_graph}, Beh={self.use_behavior}, "
+            f"Privacy={self.use_privacy}, Trim={self.use_trim}, CL={self.use_cl}, Fair={self.use_fair}, "
+            f"KL={self.use_kl}, CodebookAgg={self.use_codebook_agg}, EntropyW={self.use_entropy_weight}")
+
+        # 共享的用户码本初始化（保证所有客户端同一套码号语义）
+        torch.manual_seed(42)
+        init_user_cb = [torch.randn(self.user_cluster_num, self.latent_dim) * 0.1
+                        for _ in range(self.user_sid_length)]
+
         self.client_model = []
         self.teacher_optimizer = []
         self.student_optimizer = []
+        self.gcn_layers = config.getint("model", "gcn_layers", fallback=2)
         for i in range(self.client_num):
-            model = get_model(model_dict, self.dataset_list[i])
-            model.init_codebook(self.sids, self.cluster_num)
+            model = get_model(model_dict, self.dataset_list[i],
+                              num_users_global=self.num_users_global,
+                              user_offset=self.dataset_list[i].user_offset)
+            model.init_codebook(self.sids, self.cluster_num,
+                                self.user_cluster_num, self.user_sid_length, init_user_cb)
+            model = model.to(self.device)
+            if self.gcn_layers > 0:
+                # LightGCN++ 主干的本地图；gcn_layers=0 时退化为 MF（消融 w/o GCN）
+                model.set_local_graph(self.dataset_list[i].trainset)
             self.client_model.append(model)
-            self.teacher_optimizer.append(torch.optim.Adam(params=model.parameters(), lr=self.lr, weight_decay=self.weight_decay))
-            self.student_optimizer.append(torch.optim.Adam(params=model.parameters(), lr=self.lr, weight_decay=self.weight_decay))
+            self.teacher_optimizer.append(
+                torch.optim.Adam(params=model.parameters(), lr=self.lr, weight_decay=self.weight_decay))
 
-        self.server_model = get_model(model_dict, self.dataset_list[0])
-        self.server_model.init_codebook(self.sids, self.cluster_num)
+        # 用户码本的本地优化器（VQ 目标）：只更新用户码本
+        self.student_optimizer = []
+        for i in range(self.client_num):
+            self.student_optimizer.append(
+                torch.optim.Adam(params=self.client_model[i].user_codebook.parameters(),
+                                 lr=self.lr, weight_decay=self.weight_decay))
+
+        self.server_model = get_model(model_dict, self.dataset_list[0],
+                                      num_users_global=self.num_users_global, user_offset=0)
+        self.server_model.init_codebook(self.sids, self.cluster_num,
+                                        self.user_cluster_num, self.user_sid_length, init_user_cb)
         self.server_model = self.server_model.to(self.device)
-        self.server_paramname = [k for k in self.server_model.state_dict() if k.startswith('codebook_embeddings.')]
+
+        self.server_paramname = [
+            'user_codebook.' + str(h) + '.weight' for h in range(self.user_sid_length)] + [
+            'item_codebook.' + str(h) + '.weight' for h in range(self.sid_length)]
         self.download_paramname = self.server_paramname + ['sid']
-        self.early_stopper = EarlyStopper_base(num_trials=self.early_stop_num, save_path=self.exp_save_name, client_num=self.client_num)
+
+        self.early_stopper = EarlyStopper_base(num_trials=self.early_stop_num,
+                                               save_path=self.exp_save_name,
+                                               client_num=self.client_num)
+
+        # 数据流容器
+        self.client_user_codes = []     # 每个客户端：{local_uid: np.ndarray(H_u,)}
+        self.semantic_neighbors = []    # 每个客户端：{local_uid: [global_uid, ...]}
+        self.behavior_neighbors = []    # 每个客户端：[neighbor_client_id, ...]
+        self.client_tokens = []         # 每个客户端的物品 token 集合
+        self.meta_grads = [None] * self.client_num
+        self.pending_tokens = []        # 增量上传的新物品 token
+
+        # 码级隐私：每个用户自己决定上传几级（H_u）
+        random.seed(42)
+        self.user_H_u = []
+        for d in self.dataset_list:
+            hu = []
+            for _ in range(d.user_num):
+                r = random.random()
+                if r < 0.4:
+                    hu.append(1)
+                elif r < 0.7:
+                    hu.append(min(2, self.user_sid_length))
+                else:
+                    hu.append(self.user_sid_length)
+            self.user_H_u.append(hu)
+
+        # 通信统计
+        self.comm_log = []
+        self.anomaly_log = []
+        self.requant_log = []
 
     def build_global_config(self, config):
         self.epoch = config.getint("train", "epoch")
@@ -100,66 +283,510 @@ class RQFedRec(object):
         self.teacher_epoch = config.getint("train", "teacher_epoch")
         self.student_epoch = config.getint("train", "student_epoch")
         self.sid_update_interval = config.getint("train", "sid_update_interval", fallback=10)
+        self.recall_k = config.getint("train", "recall_k", fallback=20)
+        self.cold_start_eval = config.getboolean("train", "cold_start_eval", fallback=True)
+
+    # ------------------------------------------------------------------ 编码 / 邻居
+    def _user_entropy(self, i, local_uid):
+        """用该用户交互过的物品码分布算熵（归一化到 [0,1]），作为码熵信号。"""
+        items = np.nonzero(self.dataset_list[i].trainset[local_uid])[0]
+        if len(items) == 0:
+            return 0.0
+        codes = self.sids[items].numpy()
+        ents = []
+        for h in range(self.sid_length):
+            counts = np.bincount(codes[:, h], minlength=self.cluster_num).astype(np.float64)
+            p = counts / (counts.sum() + 1e-12)
+            p = p[p > 0]
+            ents.append(float(-(p * np.log(p)).sum() / math.log(self.cluster_num)))
+        return float(np.mean(ents))
 
     def client_init(self):
         for i in range(self.client_num):
             private_state = {k: self.server_model.state_dict()[k] for k in self.download_paramname}
             self.client_model[i].load_state_dict(private_state, strict=False)
 
-    def train_client_model(self):
+    def build_code_cooccurrence_graph(self):
+        """R2：按码级分层的用户-码二部图，前缀匹配判语义邻居，并做 2 级跳转。
+
+        RQ-VQ 是残差式的，第 h 级的码脱离前 h-1 级没有语义，所以邻居判定必须是
+        "共享前缀长度 >= 阈值"，而不是"任意共享某个码"。
+        高隐私用户（H_u < 阈值）用自适应阈值 min(sem_threshold, H_u)，避免被完全孤立。
+
+        2 级跳转对应文档"多级跳转 / 从码邻居对应的其他用户聚合"：
+        一级邻居 v 的邻居（去掉自己与一级邻居）构成二级语义邻居。
+        """
+        gid_codes, buckets = {}, {}
         for i in range(self.client_num):
-            self.client_model[i] = self.client_model[i].to(self.device)
-            self.client_model[i].train()
-            for _ in range(self.update_frequence):
-                for _ in range(self.teacher_epoch):
-                    self.dataset_list[i].UniformSample()
-                    for batch_users, batch_items, batch_ratings in self.loader_list[i]:
-                        batch_users, batch_items, batch_ratings = batch_users.to(self.device), batch_items.to(self.device), batch_ratings.to(self.device)
-                        loss = self.client_model[i].teacher_loss(batch_users, batch_items, batch_ratings)
-                        self.teacher_optimizer[i].zero_grad()
-                        loss.backward()
-                        self.teacher_optimizer[i].step()
+            for uid, codes in self.client_user_codes[i].items():
+                gid = self.user_offset[i] + uid
+                gid_codes[gid] = codes
+                th = min(self.sem_threshold, len(codes))
+                key = (th, tuple(int(c) for c in codes[:th]))
+                buckets.setdefault(key, []).append(gid)
 
-                for _ in range(self.student_epoch):
-                    self.dataset_list[i].UniformSample()
-                    for batch_users, batch_items, batch_ratings in self.loader_list[i]:
-                        batch_users, batch_items, batch_ratings = batch_users.to(self.device), batch_items.to(self.device), batch_ratings.to(self.device)
-                        loss = self.client_model[i].student_loss(batch_users, batch_items, batch_ratings)
-                        self.student_optimizer[i].zero_grad()
-                        loss.backward()
-                        self.student_optimizer[i].step()
-            self.client_model[i] = self.client_model[i].to('cpu')
+        # 一级语义邻居
+        first = {}
+        for gid, codes in gid_codes.items():
+            th = min(self.sem_threshold, len(codes))
+            key = (th, tuple(int(c) for c in codes[:th]))
+            cand = [g for g in buckets[key] if g != gid]
+            if len(cand) > self.max_neighbors:
+                rng = np.random.default_rng(gid)
+                cand = list(rng.choice(cand, self.max_neighbors, replace=False))
+            first[gid] = cand
 
-    def client_upload(self):
-        datasize_sum = 0
-        aggstate = {k: 0.0 for k in self.server_paramname}
+        # 二级跳转
+        second = {}
+        for gid, nbrs in first.items():
+            s = set()
+            for v in nbrs:
+                s.update(first.get(v, ()))
+            s.discard(gid)
+            s.difference_update(nbrs)
+            if len(s) > self.max_neighbors:
+                s = set(sorted(s)[:self.max_neighbors])
+            second[gid] = sorted(s)
+
+        self.semantic_neighbors = []
+        n1 = n2 = isolated = 0
         for i in range(self.client_num):
-            datasize = self.dataset_list[i].__len__()
-            datasize_sum += datasize
-            self.client_model[i] = self.client_model[i].to(self.device)
-            for k in self.server_paramname:
-                aggstate[k] = aggstate[k] + self.client_model[i].state_dict()[k] * datasize
-            self.client_model[i] = self.client_model[i].to("cpu")
+            d = {}
+            for uid in self.client_user_codes[i]:
+                gid = self.user_offset[i] + uid
+                f, s = first.get(gid, []), second.get(gid, [])
+                d[uid] = {'first': f, 'second': s}
+                n1 += len(f)
+                n2 += len(s)
+                isolated += int(len(f) == 0)
+            self.semantic_neighbors.append(d)
 
-        for k in self.server_paramname:
-            aggstate[k] = aggstate[k] / datasize_sum
-        self.server_model.load_state_dict(aggstate, strict=False)
+        total = max(len(gid_codes), 1)
+        self.graph_stats = {
+            'avg_first': n1 / total,
+            'avg_second': n2 / total,
+            'isolated_ratio': isolated / total,
+            'num_buckets': len(buckets),
+            'largest_bucket': max((len(v) for v in buckets.values()), default=0),
+        }
+        self.logger.info(
+            f"Code co-occurrence graph: avg 1-hop {n1 / total:.2f}, avg 2-hop {n2 / total:.2f}, "
+            f"isolated {isolated / total:.1%}, buckets {len(buckets)} "
+            f"(largest {self.graph_stats['largest_bucket']})")
+
+    def match_behavior_neighbors(self):
+        """R5：加密物品 ID 盲匹配（服务器只看到 token，看不到物品 ID）。"""
+        self.behavior_neighbors = [[] for _ in range(self.client_num)]
+        if not self.use_behavior:
+            return
+
+        inverted = {}
+        for i, tokens in enumerate(self.client_tokens):
+            for t in tokens:
+                inverted.setdefault(t, set()).add(i)
+
+        for i in range(self.client_num):
+            overlap = {}
+            for t in self.client_tokens[i]:
+                for j in inverted.get(t, ()):
+                    if j != i:
+                        overlap[j] = overlap.get(j, 0) + 1
+            top = sorted(overlap.items(), key=lambda kv: -kv[1])[:self.out_degree]
+            self.behavior_neighbors[i] = [j for j, _ in top]
+
+        avg = np.mean([len(b) for b in self.behavior_neighbors])
+        self.logger.info(f"Behavior neighbors: avg {avg:.2f} per client (encrypted item id matching)")
+
+    def compute_neighbor_bias(self):
+        """R4：服务器用"码重建"生成匿名邻居嵌入并下发（不下发原始 embedding）。
+
+        邻居的表示完全由码 + 全局用户码本重建（sum_h C_h[q_v(h)]），
+        所以服务器不需要、也拿不到任何客户端的原始用户向量。
+        """
+        client_embs, gid_emb = [], {}
+        for i in range(self.client_num):
+            embs = {}
+            for uid, codes in self.client_user_codes[i].items():
+                c = torch.tensor(codes, dtype=torch.long, device=self.device).unsqueeze(0)
+                e = self.server_model.code_embedding(c).squeeze(0).detach()
+                embs[uid] = e
+                gid_emb[self.user_offset[i] + uid] = e
+            client_embs.append(embs)
+
+        self.neighbor_bias = []
+        for i in range(self.client_num):
+            bias = {}
+            beh_vec = None
+            if self.use_behavior and self.behavior_neighbors[i]:
+                vecs = []
+                for j in self.behavior_neighbors[i]:
+                    if client_embs[j]:
+                        vecs.append(torch.stack(list(client_embs[j].values())).mean(0))
+                if vecs:
+                    beh_vec = torch.stack(vecs).mean(0)
+
+            for uid in range(self.dataset_list[i].user_num):
+                sem_vec = None
+                entry = self.semantic_neighbors[i].get(uid, {}) if self.semantic_neighbors else {}
+                f_nbrs = entry.get('first', [])
+                s_nbrs = entry.get('second', [])
+                v1 = [gid_emb[g] for g in f_nbrs if g in gid_emb]
+                v2 = [gid_emb[g] for g in s_nbrs if g in gid_emb]
+                if v1 or v2:
+                    parts, weights = [], []
+                    if v1:
+                        parts.append(torch.stack(v1).mean(0))
+                        weights.append(1.0)
+                    if v2:
+                        parts.append(torch.stack(v2).mean(0))
+                        weights.append(0.5)
+                    wsum = sum(weights)
+                    sem_vec = sum(p * w for p, w in zip(parts, weights)) / wsum
+                bias[self.user_offset[i] + uid] = {
+                    'sem': sem_vec,
+                    'beh': beh_vec,
+                    'entropy': self._user_entropy(i, uid) if self.use_entropy_weight else 0.5,
+                    'degree': int(self.dataset_list[i].trainset[uid].sum()),
+                }
+            self.neighbor_bias.append(bias)
 
     def client_download(self):
+        """R8：广播全局码本 + SID + 匿名邻居嵌入。"""
+        degrees = [int(self.dataset_list[i].trainset[uid].sum())
+                   for i in range(self.client_num) for uid in range(self.dataset_list[i].user_num)]
+        median_degree = float(np.median(degrees)) if degrees else 1.0
+
         for i in range(self.client_num):
             private_state = {k: self.server_model.state_dict()[k] for k in self.download_paramname}
             self.client_model[i].load_state_dict(private_state, strict=False)
-            self.client_model[i] = self.client_model[i].to(self.device)
+            # 基线机制：物品 embedding 由（更新后的）物品码本重建
             self.client_model[i].teacher_update()
-            self.client_model[i] = self.client_model[i].to('cpu')
+            self.client_model[i].set_neighbor_bias(self.neighbor_bias[i], median_degree=median_degree)
 
-    def reset_codebook_optimizer_state(self):
-        for model, optimizer in zip(self.client_model, self.student_optimizer):
-            for codebook in model.codebook_embeddings:
-                optimizer.state.pop(codebook.weight, None)
+    # ------------------------------------------------------------------ 本地训练
+    def train_client_model(self):
+        for i in range(self.client_num):
+            model = self.client_model[i]
+            model.train()
 
-    @torch.no_grad()
-    def update_data(self):
+            # 当前用户码（供公平分组 / 语义视图 / 表示层正则使用）
+            model.invalidate_layers()
+            with torch.no_grad():
+                user_codes = model.quantize_users().detach()
+            groups = user_codes[:, 0]
+
+            for _ in range(self.update_frequence):
+                # 1. teacher：基础推荐损失 + 双层公平 + 双视图对比
+                for _ in range(self.teacher_epoch):
+                    self.dataset_list[i].UniformSample()
+                    for batch_users, batch_items, batch_ratings in self.loader_list[i]:
+                        model.invalidate_layers()   # 上一批 step 之后 embedding 变了，层缓存作废
+                        batch_users = batch_users.to(self.device)
+                        batch_items = batch_items.to(self.device)
+                        batch_ratings = batch_ratings.to(self.device)
+
+                        if self.use_fair:
+                            per_sample = model.per_sample_loss(batch_users, batch_items, batch_ratings)
+                            gids_groups = groups[batch_users]
+                            weights = output_fair_weights(per_sample, gids_groups,
+                                                          strength=self.fair_out_strength)
+                            loss = (per_sample * weights).mean()
+                        else:
+                            loss = model.teacher_loss(batch_users, batch_items, batch_ratings)
+
+                        total_loss = loss
+
+                        if self.use_fair and self.fair_rep_weight > 0:
+                            uniq_f = torch.unique(batch_users)
+                            rep_loss = model.fairness_representation_soft(
+                                uniq_f, groups[uniq_f])
+                            total_loss = total_loss + self.fair_rep_weight * rep_loss
+
+                        if self.use_cl:
+                            uniq = torch.unique(batch_users)
+                            view1 = model._user_repr(uniq)
+                            with torch.no_grad():
+                                uc = user_codes[uniq]
+                                view2 = model.code_embedding(uc)
+                            pos_mask = (groups[uniq].unsqueeze(0) == groups[uniq].unsqueeze(1)).float()
+                            cl = model.contrastive_loss(view1, view2, pos_mask=pos_mask)
+                            total_loss = total_loss + self.cl_weight * cl
+
+                            # 结构增强视图（物品侧）：把物品邻居替换成它的离散码重建
+                            if self.item_cl_weight > 0:
+                                bi = torch.unique(batch_items)
+                                iv1 = model.embedding_item(bi)
+                                with torch.no_grad():
+                                    iv2 = model.get_item_emb(bi)
+                                icl = model.contrastive_loss(iv1, iv2)
+                                total_loss = total_loss + self.item_cl_weight * icl
+
+                        self.teacher_optimizer[i].zero_grad()
+                        total_loss.backward()
+                        self.teacher_optimizer[i].step()
+
+                # 2. 用户码本 VQ（联邦 k-means 的本地一步）
+                self.teacher_optimizer[i].zero_grad()   # 清掉上一轮残留梯度，避免和 VQ 目标混在一起
+                self.student_optimizer[i].zero_grad()
+                vq_loss, _ = model.user_quant_loss()
+                vq_loss.backward()
+                self.student_optimizer[i].step()
+
+                # 3. 物品码本蒸馏
+                for _ in range(self.student_epoch):
+                    self.dataset_list[i].UniformSample()
+                    for batch_users, batch_items, batch_ratings in self.loader_list[i]:
+                        batch_items = batch_items.to(self.device)
+                        batch_ratings = batch_ratings.to(self.device)
+                        s_loss = model.student_loss(batch_users, batch_items, batch_ratings)
+                        self.teacher_optimizer[i].zero_grad()
+                        s_loss.backward()
+                        self.teacher_optimizer[i].step()
+
+            # 4. 元学习内循环（按用户级支持集/查询集）
+            if self.use_meta and (self.epoch_i % self.meta_interval == 0):
+                self.meta_grads[i] = self.run_meta(i)
+
+    def run_meta(self, i):
+        """R15/R16：对客户端 i 的每个本地用户做支持集适应 -> 查询集元梯度。"""
+        model = self.client_model[i]
+        ds = self.dataset_list[i]
+        level_grads = [torch.zeros_like(c.weight) for c in model.user_codebook]
+        n_user = 0
+
+        for uid in range(ds.user_num):
+            pos = np.nonzero(ds.trainset[uid])[0]
+            if len(pos) < 3:
+                continue
+            k = min(self.meta_support_size, max(1, len(pos) // 2))
+            rng = np.random.default_rng(42 + uid)
+            perm = rng.permutation(len(pos))
+            support_items = torch.tensor(pos[perm[:k]], dtype=torch.long, device=self.device)
+            query_items = torch.tensor(pos[perm[k:]], dtype=torch.long, device=self.device)
+            if len(query_items) == 0:
+                continue
+            s_y = torch.ones(len(support_items), device=self.device)
+            q_y = torch.ones(len(query_items), device=self.device)
+
+            out = model.meta_adapt(uid, support_items, s_y, query_items, q_y,
+                                   steps=self.meta_steps, lr=self.meta_lr,
+                                   temperature=self.meta_temperature)
+            grads = model.meta_grads(out)
+            for h, g in enumerate(grads):
+                if g is not None:
+                    level_grads[h] += g
+            n_user += 1
+            self.requant_log.append(out['requant_err'])
+
+        if n_user > 0:
+            level_grads = [g / n_user for g in level_grads]
+        return level_grads
+
+    # ------------------------------------------------------------------ 上传
+    def client_upload(self):
+        """客户端上传：用户码序列（H_u 前缀）+ 本地码本 + 加密物品 token + LDP 元梯度。"""
+        self.client_user_codes = []
+        self.pending_tokens = []
+        upload = {'user_cb': [], 'item_cb': [], 'meta': [], 'n_users': [], 'tokens': []}
+
+        bits_codes = bits_cb = bits_meta = bits_token = 0
+
+        for i in range(self.client_num):
+            model = self.client_model[i]
+            model.invalidate_layers()
+            codes = model.quantize_users().cpu().numpy()
+
+            per_user = {}
+            for uid in range(codes.shape[0]):
+                hu = self.user_H_u[i][uid] if self.use_privacy else self.user_sid_length
+                per_user[uid] = codes[uid][:hu]
+                bits_codes += int(hu) * math.ceil(math.log2(max(self.user_cluster_num, 2)))
+            self.client_user_codes.append(per_user)
+
+            upload['user_cb'].append([c.weight.detach().clone() for c in model.user_codebook])
+            upload['item_cb'].append([c.weight.detach().clone() for c in model.item_codebook])
+            upload['n_users'].append(model.num_users_local)
+            bits_cb += (self.user_sid_length * self.user_cluster_num + self.sid_length * self.cluster_num) \
+                * self.latent_dim * 32
+
+            # 增量上传：只发本轮的"新物品" token（服务器只看到哈希，看不到物品 ID）
+            items = set(np.nonzero(self.dataset_list[i].trainset.any(axis=0))[0].tolist())
+            tokens = set(encrypt_ids(sorted(items)))
+            if self.client_tokens is None or len(self.client_tokens) <= i:
+                self.client_tokens.append(tokens)
+                new_tokens = tokens
+            else:
+                new_tokens = tokens - self.client_tokens[i]
+                self.client_tokens[i] |= tokens
+            self.pending_tokens.append(new_tokens)
+            bits_token += len(new_tokens) * 64
+
+            # 元梯度 + LDP
+            if self.use_meta and self.meta_grads[i] is not None:
+                grads = [g.detach() for g in self.meta_grads[i]]
+                if self.use_privacy:
+                    grads = ldp_noise(grads, self.ldp_epsilon, self.ldp_clip)
+                upload['meta'].append(grads)
+                bits_meta += sum(g.numel() * 32 for g in grads)
+            else:
+                upload['meta'].append(None)
+
+            self.client_model[i] = model
+
+        self.comm_log.append({
+            'codes': bits_codes, 'codebook': bits_cb, 'meta': bits_meta, 'tokens': bits_token,
+            'total': bits_codes + bits_cb + bits_meta + bits_token,
+        })
+        return upload
+
+    # ------------------------------------------------------------------ 聚合
+    def detect_anomalies(self):
+        """R6：码分布 KL 异常检测（服务器只比较分布，不需要语义标签）。"""
+        if not self.use_kl:
+            return [True] * self.client_num, [0.0] * self.client_num
+
+        K = self.user_cluster_num
+        p_global = np.zeros(K)
+        per_client = []
+        alpha = 0.1  # 拉普拉斯平滑：每个客户端只有 9 个用户，不平滑会让 KL 被稀疏性主导
+        for i in range(self.client_num):
+            p = np.zeros(K)
+            for codes in self.client_user_codes[i].values():
+                if len(codes) > 0:
+                    p[int(codes[0])] += 1
+            p = (p + alpha) / (p.sum() + alpha * K)
+            per_client.append(p)
+            p_global += p
+        p_global = p_global / (p_global.sum() + 1e-12)
+
+        accepted, kls = [], []
+        for i in range(self.client_num):
+            p = per_client[i]
+            mask = p > 0
+            kl = float(np.sum(p[mask] * np.log((p[mask] + 1e-12) / (p_global[mask] + 1e-12))))
+            kls.append(kl)
+            accepted.append(kl <= self.kl_threshold)
+
+        n_bad = sum(1 for a in accepted if not a)
+        self.anomaly_log.append({'kl': kls, 'rejected': n_bad})
+        self.logger.info(f"KL anomaly detection: rejected {n_bad}/{self.client_num}, "
+                         f"max KL {max(kls):.4f}, mean {np.mean(kls):.4f}")
+        return accepted, kls
+
+    @staticmethod
+    def _hungarian_match(centers, ref):
+        """把客户端码本中心对齐到参考码本的序号空间。
+
+        k-means / VQ 的码号是置换不变的：客户端 A 的第 3 号码可能对应 B 的第 7 号码。
+        不做对齐直接平均，聚合出来的全局码本是乱的（R1 的核心陷阱）。
+        """
+        import torch
+        d = torch.cdist(centers, ref)                       # [K, K]
+        # 贪心最近邻匹配：对每个参考中心，挑最近的未用客户端中心
+        order = []
+        used = torch.zeros(d.shape[1], dtype=torch.bool, device=d.device)
+        for k in range(d.shape[0]):
+            row = d[k].masked_fill(used, float('inf'))
+            j = int(row.argmin())
+            order.append(j)
+            used[j] = True
+        return torch.tensor(order, device=d.device)
+
+    def aggregate_codebooks(self, upload, accepted):
+        """R1：簇对齐 + 加权聚合（Trimmed-Mean）+ 广播。
+
+        聚合顺序：先按码号对齐（否则置换不变的簇号会让平均结果错乱），
+        再沿"客户端维"做 Trimmed-Mean（去掉最大/最小各 trim_ratio 比例的客户端），
+        最后按用户数加权平均（R1 的"加权聚合"）。
+        """
+        idx = [i for i in range(self.client_num) if accepted[i]]
+        if not idx:
+            idx = list(range(self.client_num))
+
+        total_users = sum(upload['n_users'][i] for i in idx)
+
+        for h in range(self.user_sid_length):
+            ref = self.server_model.user_codebook[h].weight.detach()
+            aligned, weights = [], []
+            for i in idx:
+                local = upload['user_cb'][i][h].to(self.device)
+                if self.codebook_match:
+                    order = self._hungarian_match(local, ref)
+                    tmp = torch.zeros_like(local)
+                    tmp[order] = local
+                    local = tmp
+                aligned.append(local)
+                weights.append(upload['n_users'][i] / max(total_users, 1))
+
+            stacked = torch.stack(aligned, dim=0)                       # [n, K, d]
+            w = torch.tensor(weights, device=self.device)
+            w = w / w.sum()
+            n = len(idx)
+            c = max(1, int(n * self.trim_ratio))
+            trimmed_possible = self.use_trim and n - 2 * c >= 1
+
+            if trimmed_possible and self.trim_mode == 'dim':
+                # 文档原文：每个参数维度去掉最大 / 最小的 c 个值，剩余取平均（等权）
+                sorted_t, _ = torch.sort(stacked, dim=0)
+                agg = sorted_t[c:n - c].mean(dim=0)
+            elif trimmed_possible:
+                # 客户端级裁剪：按与中位码本的距离剔掉最偏离的两端，剩余按用户数加权平均
+                med = stacked.median(dim=0).values
+                dev = (stacked - med).pow(2).sum(dim=(1, 2))
+                keep = torch.argsort(dev)[c:n - c]
+                ws = w[keep]
+                agg = (stacked[keep] * (ws / ws.sum()).view(-1, 1, 1)).sum(dim=0)
+            else:
+                agg = (stacked * w.view(-1, 1, 1)).sum(dim=0)
+            self.server_model.user_codebook[h].weight.data.copy_(agg)
+
+        # 物品码本：只做一次等权平均（不做簇对齐 / 裁剪）。
+        # 物品码本本身由服务器侧的 SID 刷新负责语义，跨客户端只是把它往各客户端蒸馏后的
+        # 方向拉一点；如果完全不做平均，它会连续 sid_update_interval 轮冻住，精度会塌。
+        if getattr(self, 'use_item_codebook_agg', True):
+            for h in range(self.sid_length):
+                acc = torch.zeros_like(self.server_model.item_codebook[h].weight)
+                for i in idx:
+                    acc += upload['item_cb'][i][h].to(self.device)
+                self.server_model.item_codebook[h].weight.data.copy_(acc / len(idx))
+
+    def aggregate_meta(self, upload, accepted):
+        """R7：元梯度加权聚合 + 外循环更新全局用户码本。"""
+        if not self.use_meta:
+            return
+        idx = [i for i in range(self.client_num) if accepted[i] and upload['meta'][i] is not None]
+        if not idx:
+            return
+
+        for h in range(self.user_sid_length):
+            acc = torch.zeros_like(self.server_model.user_codebook[h].weight)
+            cnt = 0
+            for i in idx:
+                g = upload['meta'][i][h]
+                if g is not None:
+                    acc += g.to(self.device)
+                    cnt += 1
+            if cnt:
+                acc /= cnt
+                self.server_model.user_codebook[h].weight.data.sub_(self.meta_outer_lr * acc)
+
+    def apply_trimmed_mean_guard(self):
+        """R3 的数值护栏：聚合后检查 NaN / 数值爆炸并夹紧。
+
+        真正的 Trimmed-Mean 在 aggregate_codebooks 里做（trim_mode=dim 为文档原文的
+        逐维去两端；trim_mode=client 为客户端级剔除后加权平均）。
+        """
+        if not self.use_trim:
+            return
+        for h in range(self.user_sid_length):
+            w = self.server_model.user_codebook[h].weight.data
+            if not torch.isfinite(w).all():
+                self.logger.warning("检测到非有限码本值，已替换为 0")
+                torch.nan_to_num_(w, nan=0.0)
+            w.clamp_(-10.0, 10.0)
+
+    def update_item_sid(self):
+        """保留 RQFedRec 基线的动态 SID 刷新（不属于码本聚合）。"""
         if self.epoch_i < self.sid_update_interval:
             return False
         if self.epoch_i % self.sid_update_interval != 0:
@@ -171,56 +798,99 @@ class RQFedRec(object):
 
         for sid_col in range(self.sids.shape[1]):
             labels, cluster_centers_np = self.fit_codebook(residual)
-            cluster_centers = torch.tensor(cluster_centers_np, device=self.device, dtype=self.server_model.codebook_embeddings[sid_col].weight.dtype)
-            labels = torch.cdist(torch.tensor(residual, device=self.device, dtype=cluster_centers.dtype), cluster_centers).argmin(dim=1)
-            self.server_model.codebook_embeddings[sid_col].weight.data.copy_(cluster_centers)
+            cluster_centers = torch.tensor(cluster_centers_np, device=self.device,
+                                           dtype=self.server_model.item_codebook[sid_col].weight.dtype)
+            labels = torch.cdist(torch.tensor(residual, device=self.device, dtype=cluster_centers.dtype),
+                                 cluster_centers).argmin(dim=1)
+            self.server_model.item_codebook[sid_col].weight.data.copy_(cluster_centers)
             new_sid.append(labels.cpu().numpy())
             residual = residual - cluster_centers[labels].cpu().numpy()
 
-        old_sid = self.server_model.sid.detach().clone()
-        self.server_model.sid.copy_(torch.tensor(np.column_stack(new_sid), device=self.device, dtype=torch.long))
+        self.server_model.sid.copy_(torch.tensor(np.column_stack(new_sid), device=self.device,
+                                                 dtype=torch.long))
+        # 同步服务器侧的 SID 副本（码熵信号要用最新的物品码）
+        self.sids = self.server_model.sid.detach().cpu().clone()
         self.server_model.teacher_update()
-        self.reset_codebook_optimizer_state()
         return True
 
-    def evaluate_valid(self):
-        predictions = []
-        labels = []
+    # ------------------------------------------------------------------ 评测
+    def _evaluate(self, split):
+        predictions, labels, group_ids = [], [], []
+        attrs = self.user_attrs
         for i in range(self.client_num):
-            self.client_model[i].eval()
-            self.client_model[i] = self.client_model[i].to(self.device)
-            for user, data in enumerate(self.dataset_list[i].valid):
-                this_pred = self.client_model[i].getUsersRating(user, data)
+            model = self.client_model[i]
+            model.eval()
+            data_split = getattr(self.dataset_list[i], split)
+            label_split = getattr(self.dataset_list[i], split + 'label')
+            for user, data in enumerate(data_split):
+                data_idx = torch.as_tensor(data, dtype=torch.long, device=self.device)
+                this_pred = model.getUsersRating(user, data_idx)
                 scores = torch.full((self.dataset_list[i].item_num,), -1.0).to(self.device)
-                scores[data] = this_pred
-                trainset = torch.tensor(self.dataset_list[i].trainset[user] > 0)
+                scores[data_idx] = this_pred.reshape(-1)
+                trainset = torch.tensor(self.dataset_list[i].trainset[user] > 0,
+                                        device=self.device)
                 scores[trainset] = -1.0
-                prediction = custom_topk(scores, k=10)[1].cpu().numpy()
+                if split == 'test':
+                    validset = torch.tensor(self.dataset_list[i].validset[user] > 0,
+                                            device=self.device)
+                    scores[validset] = -1.0
+                prediction = custom_topk(scores, k=max(self.recall_k, 20))[1].cpu().numpy()
                 predictions.append(prediction)
-                labels.append(self.dataset_list[i].validlabel[user])
-            self.client_model[i] = self.client_model[i].to('cpu')
-        return calculate_all(labels, predictions, [10])
+                labels.append(label_split[user])
+                if attrs is not None:
+                    group_ids.append(self.user_offset[i] + user)
+
+        metrics = calculate_all(labels, predictions, [self.recall_k, 10])
+        out = {
+            'precision@k': metrics[0], 'recall@k': metrics[1], 'f1@k': metrics[2],
+            'mrr@k': metrics[3], 'ndcg@k': metrics[4],
+        }
+        # R25：多样性代理（top-k 去重率）+ 码熵可解释性信号
+        out['diversity@k'] = float(np.mean(
+            [len(set(p[:self.recall_k].tolist())) / max(self.recall_k, 1) for p in predictions]))
+        if attrs is not None:
+            out['group'] = group_fairness(labels, predictions, group_ids, attrs, self.recall_k)
+        return out
+
+    def evaluate_valid(self):
+        return self._evaluate('valid')
 
     def evaluate_test(self):
-        predictions = []
-        labels = []
-        for i in range(self.client_num):
-            self.client_model[i].eval()
-            self.client_model[i] = self.client_model[i].to(self.device)
-            for user, data in enumerate(self.dataset_list[i].test):
-                this_pred = self.client_model[i].getUsersRating(user, data)
-                scores = torch.full((self.dataset_list[i].item_num,), -1.0).to(self.device)
-                scores[data] = this_pred
-                trainset = torch.tensor(self.dataset_list[i].trainset[user] > 0)
-                validset = torch.tensor(self.dataset_list[i].validset[user] > 0)
-                scores[trainset] = -1.0
-                scores[validset] = -1.0
-                prediction = custom_topk(scores, k=10)[1].cpu().numpy()
-                predictions.append(prediction)
-                labels.append(self.dataset_list[i].testlabel[user])
-            self.client_model[i] = self.client_model[i].to('cpu')
-        return calculate_all(labels, predictions, [10])
+        return self._evaluate('test')
 
+    def evaluate_coldstart(self, steps_list=(1, 3, 5)):
+        """R21：新用户冷启动 —— 只用少量交互做 k 步元适应，再看排序效果。
+
+        每个用户留出最后 20% 的正交互当作"新用户的少量记录"，其余当作背景，
+        适应后在整个物品集上排序（掩掉已见物品），报 Recall/NDCG@k。
+        """
+        k = self.recall_k
+        results = {}
+        for steps in steps_list:
+            labels, preds = [], []
+            for i in range(self.client_num):
+                model = self.client_model[i]
+                for uid in range(self.dataset_list[i].user_num):
+                    pos = np.nonzero(self.dataset_list[i].trainset[uid])[0]
+                    if len(pos) < 10:
+                        continue
+                    n_cold = max(2, int(len(pos) * 0.2))
+                    cold, warm = pos[-n_cold:], pos[:-n_cold]
+                    emb = model.adapt_user(
+                        uid, torch.tensor(warm, dtype=torch.long, device=self.device),
+                        steps=steps, lr=self.meta_lr, temperature=self.meta_temperature)
+                    scores = model.f(torch.matmul(emb, model.embedding_item.weight.t()))
+                    scores[torch.tensor(warm, dtype=torch.long, device=self.device)] = -1.0
+                    preds.append(custom_topk(scores, k=k)[1].cpu().numpy())
+                    labels.append(cold.tolist())
+            if labels:
+                _, recalls, _, _, ndcgs = calculate_all(labels, preds, [k])
+                results[steps] = {'recall': float(recalls[0]), 'ndcg': float(ndcgs[0]), 'n': len(labels)}
+            else:
+                results[steps] = {'recall': 0.0, 'ndcg': 0.0, 'n': 0}
+        return results
+
+    # ------------------------------------------------------------------ 主循环
     def fit(self):
         for epoch_i in range(self.epoch):
             start_time = time.time()
@@ -233,27 +903,61 @@ class RQFedRec(object):
             self.train_client_model()
             self.logger.info(f"Finish client train in {(time.time() - start_time):.2f}s")
 
-            self.client_upload()
+            upload = self.client_upload()
             self.logger.info(f"Finish upload in {(time.time() - start_time):.2f}s")
 
+            accepted, kls = self.detect_anomalies()
+
+            if self.use_codebook_agg:
+                self.aggregate_codebooks(upload, accepted)
+            self.aggregate_meta(upload, accepted)
+            self.apply_trimmed_mean_guard()
+
             if epoch_i > 0:
-                self.update_data()
+                self.update_item_sid()
+
+            if self.use_graph:
+                self.build_code_cooccurrence_graph()
+            else:
+                self.semantic_neighbors = [{} for _ in range(self.client_num)]
+
+            self.match_behavior_neighbors()
+            self.compute_neighbor_bias()
 
             self.client_download()
             self.logger.info(f"Finish download in {(time.time() - start_time):.2f}s")
 
             valid_metric = self.evaluate_valid()
-            self.logger.info(f"Finish valid valid set epoch {epoch_i} in {(time.time() - start_time):.2f}s, recall: {valid_metric[1]}, mrr: {valid_metric[3]}, ndcg: {valid_metric[4]}.")
+            self.logger.info(
+                f"[epoch {epoch_i}] valid recall@{self.recall_k}: {valid_metric['recall@k'][0]:.4f}, "
+                f"ndcg@{self.recall_k}: {valid_metric['ndcg@k'][0]:.4f}, "
+                f"comm: {self.comm_log[-1]['total'] / 1e6:.3f} Mbit")
 
             if epoch_i < self.sid_update_interval:
                 self.logger.info(f"Skip early stop before warm epoch {self.sid_update_interval}.")
                 continue
 
-            if not self.early_stopper.is_continuable(self.client_model, valid_metric[1][0], all_accuracy=valid_metric):
+            if not self.early_stopper.is_continuable(
+                    self.client_model, valid_metric['recall@k'][0], all_accuracy=valid_metric):
                 self.logger.info(f'early stop at epoch {epoch_i}')
-                self.logger.info(f'validation: best recall: {self.early_stopper.best_accuracy}')
+                self.logger.info(f"validation: best recall: {self.early_stopper.best_accuracy}")
                 self.client_model = self.early_stopper.model_load(self.client_model)
                 break
 
         test_metric = self.evaluate_test()
-        self.logger.info(f"recall: {test_metric[1]}, mrr: {test_metric[3]}, ndcg: {test_metric[4]}.")
+        self.logger.info(f"[test] " + ", ".join(
+            f"{k}: {v}" for k, v in test_metric.items() if k != 'group'))
+        if 'group' in test_metric:
+            self.logger.info(f"[test group fairness] {test_metric['group']}")
+
+        # R21 冷启动
+        if getattr(self, 'cold_start_eval', True):
+            cs = self.evaluate_coldstart()
+            self.logger.info(f"[cold start] {cs}")
+
+        if self.requant_log:
+            self.logger.info(f"再量化损失 (relax -> argmax) 平均: {np.mean(self.requant_log):.6f}")
+        if self.comm_log:
+            self.logger.info(f"平均每轮通信量: {np.mean([c['total'] for c in self.comm_log]) / 1e6:.3f} Mbit")
+        if self.anomaly_log:
+            self.logger.info(f"异常检测: 平均每轮剔除 {np.mean([a['rejected'] for a in self.anomaly_log]):.2f} 个客户端")

@@ -16,11 +16,20 @@ def set_seeds(seed):
     torch.backends.cudnn.enabled = False
 
 def get_split_dataset(dataset_dict, split_number):
+    """按客户端切分数据，并为每个客户端分配全局用户 ID 偏移。
+
+    FedCodeFair-B 需要跨客户端识别用户（码共现图、匿名邻居、群体公平评测），
+    因此客户端 i 的本地用户 u 对应全局用户 user_offset + u。
+    """
     dataset_path = dataset_dict['path']
     dataset_list = list()
+    offset = 0
     for i in range(split_number):
         dataset_dict['path'] = dataset_path + f'_{split_number}/{i}'
-        dataset_list.append(get_dataset(dataset_dict))
+        dataset = get_dataset(dataset_dict)
+        dataset.user_offset = offset
+        offset += dataset.user_num
+        dataset_list.append(dataset)
     dataset_dict['path'] = dataset_path
     return dataset_list
 
@@ -31,11 +40,11 @@ def get_dataset(dataset_dict):
     else:
         raise ValueError(("No dataset " + name + " is found."))
 
-def get_model(model_dict, dataset):
+def get_model(model_dict, dataset, **kwargs):
     name = model_dict['name']
     try:
         model_class = globals()[name]
-        return model_class(model_dict, dataset)
+        return model_class(model_dict, dataset, **kwargs)
     except KeyError:
         raise ValueError(f"No model {name} is found.")
 

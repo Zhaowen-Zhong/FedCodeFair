@@ -17,6 +17,8 @@ class PairDataset(Dataset):
         self.user_num = self.trainset.shape[0]
         self.item_num = self.trainset.shape[1]
         self.users = list(range(self.user_num))
+        # 全局用户 ID 偏移（由 get_split_dataset 赋值）：本地用户 u <-> 全局 user_offset + u
+        self.user_offset = 0
         self.getlabel()
         self.sample()
 
