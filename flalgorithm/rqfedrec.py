@@ -200,6 +200,9 @@ class RQFedRec(object):
 
         # 码共现图 / 双通道
         self.sem_threshold = config.getint("train", "sem_threshold", fallback=2)
+        # 语义邻居聚合方式：mean=邻居表示直接平均（旧）；code=码节点级聚合（每级取邻居众数码的中心）；
+        # code_delta=只注入"邻居众数码与自身码不同"的那一级的差值方向
+        self.sem_agg_mode = config.get("train", "sem_agg_mode", fallback="mean")
         self.max_neighbors = config.getint("train", "max_neighbors", fallback=20)
         self.out_degree = config.getint("train", "out_degree", fallback=10)  # 行为邻居数
 
@@ -467,15 +470,55 @@ class RQFedRec(object):
         邻居的表示完全由码 + 全局用户码本重建（sum_h C_h[q_v(h)]），
         所以服务器不需要、也拿不到任何客户端的原始用户向量。
         """
-        client_embs, gid_emb = [], {}
+        self.logger.info(f"语义邻居聚合方式: {self.sem_agg_mode}")
+        client_embs, gid_emb, gid_codes = [], {}, {}
         for i in range(self.client_num):
             embs = {}
             for uid, codes in self.client_user_codes[i].items():
                 c = torch.tensor(codes, dtype=torch.long, device=self.device).unsqueeze(0)
                 e = self.server_model.code_embedding(c).squeeze(0).detach()
                 embs[uid] = e
-                gid_emb[self.user_offset[i] + uid] = e
+                gid = self.user_offset[i] + uid
+                gid_emb[gid] = e
+                gid_codes[gid] = np.asarray(codes, dtype=np.int64)
             client_embs.append(embs)
+
+        # 码节点级聚合所需的码本中心（H 级，每级 K x d）
+        centers = [cb.weight.detach() for cb in self.server_model.user_codebook]
+        H_cb = len(centers)
+
+        def code_node_vec(nbr_lists, own_codes):
+            """逐级取邻居的加权众数码，返回这些码节点中心的聚合向量。
+
+            nbr_lists: [(全局邻居 id 列表, 权重)]
+            own_codes: 传入则只保留"众数码与自身不同"的级别（code_delta 模式）
+            """
+            votes = [np.zeros(centers[h].shape[0], dtype=np.float64) for h in range(H_cb)]
+            for gids, w in nbr_lists:
+                for g in gids:
+                    c = gid_codes.get(g)
+                    if c is None:
+                        continue
+                    for h in range(min(H_cb, len(c))):
+                        votes[h][c[h]] += w
+            parts = []
+            for h in range(H_cb):
+                if votes[h].sum() <= 0:
+                    continue
+                k = int(votes[h].argmax())
+                if own_codes is not None:
+                    own_h = int(own_codes[h]) if h < len(own_codes) else -1
+                    if k == own_h:
+                        continue
+                    if own_h >= 0:
+                        parts.append(centers[h][k] - centers[h][own_h])
+                    else:
+                        parts.append(centers[h][k])
+                else:
+                    parts.append(centers[h][k])
+            if not parts:
+                return None
+            return torch.stack(parts).mean(0)
 
         self.neighbor_bias = []
         for i in range(self.client_num):
@@ -494,18 +537,25 @@ class RQFedRec(object):
                 entry = self.semantic_neighbors[i].get(uid, {}) if self.semantic_neighbors else {}
                 f_nbrs = entry.get('first', [])
                 s_nbrs = entry.get('second', [])
-                v1 = [gid_emb[g] for g in f_nbrs if g in gid_emb]
-                v2 = [gid_emb[g] for g in s_nbrs if g in gid_emb]
-                if v1 or v2:
-                    parts, weights = [], []
-                    if v1:
-                        parts.append(torch.stack(v1).mean(0))
-                        weights.append(1.0)
-                    if v2:
-                        parts.append(torch.stack(v2).mean(0))
-                        weights.append(0.5)
-                    wsum = sum(weights)
-                    sem_vec = sum(p * w for p, w in zip(parts, weights)) / wsum
+                if self.sem_agg_mode in ("code", "code_delta"):
+                    own = self.client_user_codes[i].get(uid)
+                    own = np.asarray(own, dtype=np.int64) if own is not None else None
+                    sem_vec = code_node_vec(
+                        [(f_nbrs, 1.0), (s_nbrs, 0.5)],
+                        own if self.sem_agg_mode == "code_delta" else None)
+                else:
+                    v1 = [gid_emb[g] for g in f_nbrs if g in gid_emb]
+                    v2 = [gid_emb[g] for g in s_nbrs if g in gid_emb]
+                    if v1 or v2:
+                        parts, weights = [], []
+                        if v1:
+                            parts.append(torch.stack(v1).mean(0))
+                            weights.append(1.0)
+                        if v2:
+                            parts.append(torch.stack(v2).mean(0))
+                            weights.append(0.5)
+                        wsum = sum(weights)
+                        sem_vec = sum(p * w for p, w in zip(parts, weights)) / wsum
                 bias[self.user_offset[i] + uid] = {
                     'sem': sem_vec,
                     'beh': beh_vec,
