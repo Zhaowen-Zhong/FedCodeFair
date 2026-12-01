@@ -975,6 +975,9 @@ class RQFedRec(object):
                     emb = model.adapt_user(
                         uid, torch.tensor(support, dtype=torch.long, device=self.device),
                         steps=steps, lr=self.meta_lr, temperature=self.meta_temperature)
+                    # adapt_user 返回形状为 [1, d]（因为 _user_repr 带 batch 维），
+                    # 必须先压平，否则下面用物品下标去索引第 0 维会越界（CUDA 断言崩溃）
+                    emb = emb.reshape(-1)
                     scores = model.f(torch.matmul(emb, model.embedding_item.weight.t()))
                     scores[torch.tensor(support, dtype=torch.long, device=self.device)] = -1.0
                     preds.append(custom_topk(scores, k=k)[1].cpu().numpy())
