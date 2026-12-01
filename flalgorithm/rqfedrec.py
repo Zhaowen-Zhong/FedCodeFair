@@ -83,6 +83,31 @@ class RQFedRec(object):
 
         self.generate_codebook(dataset_dict)
         self.load_user_attrs(dataset_dict)
+        self.make_cold_users(config)
+
+    def make_cold_users(self, config):
+        """R21 冷启动协议：留出一部分用户完全不参与训练，只用少量交互做适应。
+
+        之前的做法是"用户照常训练、再拿最后 20% 交互当新数据"，那些交互其实模型已经见过，
+        测出来的不是冷启动能力。现在改为真正的用户级留出：train 行清零，support 另存。
+        """
+        import scipy.sparse as sp
+        self.cold_user_ratio = config.getfloat("train", "cold_user_ratio", fallback=0.0)
+        self.cold_steps = config.getint("train", "cold_steps", fallback=5)
+        if self.cold_user_ratio <= 0:
+            return
+        rng = np.random.default_rng(config.getint("exp", "random_seed"))
+        n_total = 0
+        for ds in self.dataset_list:
+            n_cold = max(1, int(ds.user_num * self.cold_user_ratio))
+            cold = rng.choice(ds.user_num, size=n_cold, replace=False)
+            ds.cold_users = set(int(u) for u in cold)
+            ds.cold_support = {int(u): np.nonzero(ds.trainset[u])[0].copy() for u in cold}
+            ds.trainset[cold, :] = 0
+            ds.sp_trainset = sp.csr_matrix(ds.trainset)
+            ds.sample()
+            n_total += n_cold
+        self.logger.info(f"冷启动协议：留出 {n_total} 个用户不参与训练（ratio={self.cold_user_ratio}）")
 
     def fit_codebook(self, residual):
         size_min = min(len(residual) // (self.cluster_num * 2), 50)
@@ -928,30 +953,32 @@ class RQFedRec(object):
         return self._evaluate('test')
 
     def evaluate_coldstart(self, steps_list=(1, 3, 5)):
-        """R21：新用户冷启动 —— 只用少量交互做 k 步元适应，再看排序效果。
+        """R21：新用户冷启动 —— 留出用户只用少量支持交互做 k 步适应，再看排序效果。
 
-        每个用户留出最后 20% 的正交互当作"新用户的少量记录"，其余当作背景，
-        适应后在整个物品集上排序（掩掉已见物品），报 Recall/NDCG@k。
+        留出用户完全不参与训练（见 make_cold_users），support 是他们的历史交互，
+        评测目标是其 test 标签；排序前屏蔽 support 物品。
         """
         k = self.recall_k
         results = {}
         for steps in steps_list:
             labels, preds = [], []
             for i in range(self.client_num):
+                ds = self.dataset_list[i]
                 model = self.client_model[i]
-                for uid in range(self.dataset_list[i].user_num):
-                    pos = np.nonzero(self.dataset_list[i].trainset[uid])[0]
-                    if len(pos) < 10:
+                cold = getattr(ds, "cold_users", None)
+                if not cold:
+                    continue
+                for uid in sorted(cold):
+                    support = ds.cold_support.get(uid)
+                    if support is None or len(support) < 2:
                         continue
-                    n_cold = max(2, int(len(pos) * 0.2))
-                    cold, warm = pos[-n_cold:], pos[:-n_cold]
                     emb = model.adapt_user(
-                        uid, torch.tensor(warm, dtype=torch.long, device=self.device),
+                        uid, torch.tensor(support, dtype=torch.long, device=self.device),
                         steps=steps, lr=self.meta_lr, temperature=self.meta_temperature)
                     scores = model.f(torch.matmul(emb, model.embedding_item.weight.t()))
-                    scores[torch.tensor(warm, dtype=torch.long, device=self.device)] = -1.0
+                    scores[torch.tensor(support, dtype=torch.long, device=self.device)] = -1.0
                     preds.append(custom_topk(scores, k=k)[1].cpu().numpy())
-                    labels.append(cold.tolist())
+                    labels.append(ds.testlabel[uid])
             if labels:
                 _, recalls, _, _, ndcgs = calculate_all(labels, preds, [k])
                 results[steps] = {'recall': float(recalls[0]), 'ndcg': float(ndcgs[0]), 'n': len(labels)}

@@ -49,6 +49,8 @@ class RQFedRec(BasicModel):
 
         # 语义邻居的注入位置：bias=加到用户表示（默认）; cl=只用于对比学习; none=不注入
         self.sem_inject_mode = config.get('sem_inject_mode', fallback='bias')
+        # 语义邻居只在稀疏用户上注入（诊断结论：活跃用户上注入会掉点）
+        self.sem_gate = config.getboolean('sem_gate', fallback=False)
         # 双通道 / 三路聚合相关
         self.beta0 = config.getfloat('beta0', fallback=1.0)   # 行为邻居基础权重
         self.gamma0 = config.getfloat('gamma0', fallback=1.0)  # 语义邻居基础权重
@@ -182,9 +184,19 @@ class RQFedRec(BasicModel):
         return torch.softmax(s, dim=0)
 
     def _sparse_channel_weights(self, degree):
-        """稀疏度 -> (λ_beh, λ_sem)。稀疏用户行为邻居少，更依赖语义邻居。"""
-        lam_beh = float(min(degree / max(self.median_degree, 1e-6), 1.0))
-        return self.nbr_scale * lam_beh, self.nbr_scale * (1.0 - lam_beh)
+        """稀疏度 -> (λ_beh, λ_sem)。
+
+        文档 4.1：稀疏用户行为邻居少，应该更依赖语义邻居；活跃用户相反。
+        诊断结论：全局等权注入会让 Q3/Q4（活跃用户）掉点，而 Q1/Q2（稀疏）涨点。
+        因此 sem_gate=True 时改成"只在稀疏用户上注入，且强度按 (1-ratio)^2 衰减"。
+        """
+        ratio = min(degree / max(self.median_degree, 1e-6), 1.0)
+        lam_beh = self.nbr_scale * ratio
+        if self.sem_gate and ratio >= 1.0:
+            lam_sem = 0.0
+        else:
+            lam_sem = self.nbr_scale * (1.0 - ratio) ** 2
+        return lam_beh, lam_sem
 
     def set_neighbor_bias(self, bias_dict, median_degree=1.0):
         """接收服务器下发的匿名邻居嵌入 + 本地算好的熵/度数，构建稠密权重。
@@ -444,19 +456,21 @@ class RQFedRec(BasicModel):
             retain_graph=False, allow_unused=True)
 
     def adapt_user(self, user_local, items, steps=3, lr=0.01, temperature=1.0):
-        """R21 冷启动：只给少量支持交互，用内循环快速得到该用户的适应后表示。
+        """R21 冷启动：只给少量支持交互，用内循环快速适应。
 
-        与 meta_adapt 共用同一套"θ 固定、只更新 φ"的机制，只是这里不需要查询集，
-        返回适应后的用户表示供排序使用。
+        关键修复：排序**必须**基于用户训练好的表示，只把"适应产生的增量"叠加上去。
+        之前直接返回码本重建向量，等于丢掉了用户的全部个性化信息，Recall 会掉到 0.001。
         """
         centers = torch.stack([c.weight for c in self.user_codebook]).detach()
         H, K, d = centers.shape
         with torch.no_grad():
-            u = self._user_repr(torch.tensor([int(user_local)], device=self.device)).detach()
+            base = self._user_repr(torch.tensor([int(user_local)], device=self.device)).detach()
 
         flat = centers.reshape(H * K, d)
-        logits = (-torch.cdist(u, flat)).reshape(H, K).squeeze(0)
+        logits = (-torch.cdist(base, flat)).reshape(H, K).squeeze(0)
         delta = torch.zeros_like(logits, requires_grad=True)
+        p0 = F.softmax(logits / temperature, dim=-1)
+        soft0 = torch.einsum('hk,hkd->d', p0, centers)
 
         item_emb = self.embedding_item(items).detach()
         y = torch.ones(len(items), device=self.device)
@@ -469,7 +483,8 @@ class RQFedRec(BasicModel):
             delta = (delta - lr * g).detach().requires_grad_(True)
 
         p = F.softmax((logits + delta) / temperature, dim=-1)
-        return torch.einsum('hk,hkd->d', p, centers).detach()
+        soft = torch.einsum('hk,hkd->d', p, centers)
+        return (base + (soft - soft0)).detach()
 
     # ------------------------------------------------------------------ 公平性
     def fairness_representation(self, codes, groups, num_codes=None):
