@@ -464,6 +464,25 @@ class RQFedRec(object):
         avg = np.mean([len(b) for b in self.behavior_neighbors])
         self.logger.info(f"Behavior neighbors: avg {avg:.2f} per client (encrypted item id matching)")
 
+    def build_hard_neg_pool(self):
+        """用物品码中心构造"码空间近邻表"，作为难负样本的候选池。
+
+        只用全局物品码本，不涉及任何客户端的用户-物品交互，因此不产生额外隐私暴露。
+        """
+        with torch.no_grad():
+            codes = self.sids.long().to(self.device)
+            H = codes.shape[1]
+            centers = torch.stack([cb.weight.detach() for cb in self.server_model.item_codebook])
+            emb = torch.zeros(codes.shape[0], centers.shape[2], device=self.device)
+            for h in range(H):
+                emb = emb + centers[h][codes[:, h]]
+            emb = torch.nn.functional.normalize(emb, dim=1)
+            sim = emb @ emb.t()
+            sim.fill_diagonal_(-2.0)
+            k = min(self.hard_neg_topk, sim.shape[0] - 1)
+            _, idx = sim.topk(k, dim=1)
+        return idx.cpu().numpy()
+
     def compute_neighbor_bias(self):
         """R4：服务器用"码重建"生成匿名邻居嵌入并下发（不下发原始 embedding）。
 
@@ -579,6 +598,10 @@ class RQFedRec(object):
 
     # ------------------------------------------------------------------ 本地训练
     def train_client_model(self):
+        # 码引导的难负样本：每轮用当前物品码中心重建一次近邻表（1682×1682，代价可忽略）
+        if self.use_hard_neg:
+            self.hard_pool = self.build_hard_neg_pool()
+
         for i in range(self.client_num):
             model = self.client_model[i]
             model.train()
@@ -592,7 +615,11 @@ class RQFedRec(object):
             for _ in range(self.update_frequence):
                 # 1. teacher：基础推荐损失 + 双层公平 + 双视图对比
                 for _ in range(self.teacher_epoch):
-                    self.dataset_list[i].UniformSample()
+                    if self.use_hard_neg and getattr(self, "hard_pool", None) is not None:
+                        self.dataset_list[i].UniformSampleHard(
+                            self.hard_pool, self.hard_neg_ratio)
+                    else:
+                        self.dataset_list[i].UniformSample()
                     for batch_users, batch_items, batch_ratings in self.loader_list[i]:
                         model.invalidate_layers()   # 上一批 step 之后 embedding 变了，层缓存作废
                         batch_users = batch_users.to(self.device)
@@ -651,7 +678,11 @@ class RQFedRec(object):
 
                 # 3. 物品码本蒸馏
                 for _ in range(self.student_epoch):
-                    self.dataset_list[i].UniformSample()
+                    if self.use_hard_neg and getattr(self, "hard_pool", None) is not None:
+                        self.dataset_list[i].UniformSampleHard(
+                            self.hard_pool, self.hard_neg_ratio)
+                    else:
+                        self.dataset_list[i].UniformSample()
                     for batch_users, batch_items, batch_ratings in self.loader_list[i]:
                         batch_items = batch_items.to(self.device)
                         batch_ratings = batch_ratings.to(self.device)

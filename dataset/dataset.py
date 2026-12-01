@@ -71,6 +71,34 @@ class PairDataset(Dataset):
         d1, d2, d3 = zip(*S)
         self.S = [torch.tensor(d1).to(torch.long), torch.tensor(d2).to(torch.long), torch.tensor(d3)]
 
+    def UniformSampleHard(self, hard_pool, hard_ratio=0.5):
+        """码引导的难负样本采样。
+
+        以概率 hard_ratio 从"当前正样本物品在码空间中的近邻"里取负样本，
+        其余情况回退到均匀随机负采样。
+
+        hard_pool: [n_items, M] 整数数组，每行是该物品在码中心空间里的 M 个近邻
+        """
+        S = list()
+        all_item_num = np.arange(self.item_num)
+        for user in self.users:
+            posForUser = self.trainposItems[user]
+            pos_set = set(posForUser.tolist())
+            negforUser_all = np.setdiff1d(all_item_num, posForUser)
+            for pos in posForUser:
+                S.append([user, pos, 1.0])
+                for _ in range(self.num_negative):
+                    negitem = None
+                    if hard_ratio > 0 and random.random() < hard_ratio:
+                        cands = [int(c) for c in hard_pool[pos] if int(c) not in pos_set]
+                        if cands:
+                            negitem = random.choice(cands)
+                    if negitem is None:
+                        negitem = int(random.choice(negforUser_all))
+                    S.append([user, negitem, 0.0])
+        d1, d2, d3 = zip(*S)
+        self.S = [torch.tensor(d1).to(torch.long), torch.tensor(d2).to(torch.long), torch.tensor(d3)]
+
     def ValidSample(self):
         self.valid = list()
         self.test = list()
