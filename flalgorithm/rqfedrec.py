@@ -232,6 +232,11 @@ class RQFedRec(object):
         self.use_kl = config.getboolean("train", "use_kl", fallback=True)
         self.use_codebook_agg = config.getboolean("train", "use_codebook_agg", fallback=True)
         self.use_entropy_weight = config.getboolean("train", "use_entropy_weight", fallback=True)
+        self.use_hard_neg = config.getboolean("train", "use_hard_neg", fallback=False)
+        self.hard_neg_ratio = config.getfloat("train", "hard_neg_ratio", fallback=0.5)
+        self.hard_neg_topk = config.getint("train", "hard_neg_topk", fallback=10)
+        self.cold_lr = config.getfloat("train", "cold_lr", fallback=0.5)
+
 
         self.logger.info(
             f"消融开关: Meta={self.use_meta}, Graph={self.use_graph}, Beh={self.use_behavior}, "
@@ -1055,7 +1060,7 @@ class RQFedRec(object):
                         continue
                     emb = model.adapt_user(
                         uid, torch.tensor(support, dtype=torch.long, device=self.device),
-                        steps=steps, lr=self.meta_lr, temperature=self.meta_temperature)
+                        steps=steps, lr=self.cold_lr, temperature=self.meta_temperature)
                     # adapt_user 返回形状为 [1, d]（因为 _user_repr 带 batch 维），
                     # 必须先压平，否则下面用物品下标去索引第 0 维会越界（CUDA 断言崩溃）
                     emb = emb.reshape(-1)
