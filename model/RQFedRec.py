@@ -404,8 +404,7 @@ class RQFedRec(BasicModel):
             第二次迭代就会报 "Trying to backward through the graph a second time"。
             """
             c = torch.stack([cb.weight for cb in self.user_codebook])   # [H, K, d]
-            flat = c.reshape(H * K, d)
-            lg = (-torch.cdist(u, flat)).reshape(H, K)                  # [H, K]，对 θ 可导
+            lg = self._code_logits(u, c).squeeze(0)                    # [H, K]，对 θ 可导
             return lg, c
 
         # φ 从上一轮的结果继续（个性化参数跨轮持久），而不是每轮从零开始
@@ -455,6 +454,21 @@ class RQFedRec(BasicModel):
             meta_out['meta_loss'], meta_out['params'],
             retain_graph=False, allow_unused=True)
 
+    def _code_logits(self, base, centers):
+        """把「负距离」标准化成可用的码分配 logits。
+
+        直接用 -cdist 当 logits 时，用户表示与码中心的距离通常在 10~20，
+        softmax 会饱和成 one-hot，梯度几乎为 0 —— 元学习和冷启动适应都会退化成空操作
+        （表现为 1 步与 5 步结果完全相同）。这里按每个用户自己的距离分布做标准化：
+        最近的码 logit 记 0，其余按标准差摊开，保证 softmax 有梯度。
+        """
+        H, K, d = centers.shape
+        flat = centers.reshape(H * K, d)
+        dist = torch.cdist(base, flat).reshape(base.shape[0], H, K)
+        dmin = dist.min(dim=2, keepdim=True).values
+        scale = dist.std(dim=2, keepdim=True).clamp(min=1e-6)
+        return -(dist - dmin) / scale
+
     def adapt_user(self, user_local, items, steps=3, lr=0.01, temperature=1.0):
         """R21 冷启动：只给少量支持交互，用内循环快速适应。
 
@@ -467,7 +481,7 @@ class RQFedRec(BasicModel):
             base = self._user_repr(torch.tensor([int(user_local)], device=self.device)).detach()
 
         flat = centers.reshape(H * K, d)
-        logits = (-torch.cdist(base, flat)).reshape(H, K).squeeze(0)
+        logits = self._code_logits(base, centers).squeeze(0)
         delta = torch.zeros_like(logits, requires_grad=True)
         p0 = F.softmax(logits / temperature, dim=-1)
         soft0 = torch.einsum('hk,hkd->d', p0, centers)
