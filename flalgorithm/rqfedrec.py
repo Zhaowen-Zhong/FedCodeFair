@@ -590,9 +590,6 @@ class RQFedRec(object):
                     vec = self.server_model.code_embedding(c).squeeze(0)
                     key = (h, tuple(int(x) for x in codes[:h]))
                     buckets[lv].setdefault(key, []).append(vec)
-                    vecs[lv] = key
-                pos_c[gid] = vecs[1]
-                pos_f[gid] = vecs[2]
 
             proto = {lv: {} for lv in levels}
             for lv in levels:
