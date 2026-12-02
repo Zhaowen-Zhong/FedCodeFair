@@ -51,6 +51,9 @@ class RQFedRec(BasicModel):
         self.sem_inject_mode = config.get('sem_inject_mode', fallback='bias')
         # 语义邻居只在稀疏用户上注入（诊断结论：活跃用户上注入会掉点）
         self.sem_gate = config.getboolean('sem_gate', fallback=False)
+        # 语义消息注入位置：out=只加到输出表示（旧做法）；
+        # layer0=注入到第 0 层用户嵌入，随两跳传播扩散到邻居用户
+        self.sem_inject_pos = config.get('sem_inject_pos', fallback='out')
         # 双通道 / 三路聚合相关
         self.beta0 = config.getfloat('beta0', fallback=1.0)   # 行为邻居基础权重
         self.gamma0 = config.getfloat('gamma0', fallback=1.0)  # 语义邻居基础权重
@@ -162,8 +165,11 @@ class RQFedRec(BasicModel):
         item_emb = self.embedding_item.weight
         e1 = torch.matmul(self.hist, item_emb)
         if self.gcn_layers >= 2:
-            e0 = self.embedding_user(self.global_ids(
-                torch.arange(self.num_users_local, device=self.device)))
+            ar = torch.arange(self.num_users_local, device=self.device)
+            gids_all = self.global_ids(ar)
+            e0 = self.embedding_user(gids_all)
+            if self.sem_inject_pos == 'layer0' and self.sem_bias is not None:
+                e0 = e0 + self.lam_sem[gids_all].unsqueeze(1) * self.sem_bias[gids_all]
             e2 = torch.matmul(self.hist, torch.matmul(self.hist.t(), e0))
         else:
             e2 = torch.zeros_like(e1)
@@ -268,7 +274,7 @@ class RQFedRec(BasicModel):
         if self.sem_bias is not None:
             out = out + self.lam_beh[gids].unsqueeze(1) * self.beh_bias[gids]
             # 语义邻居可以只走对比学习（sem_inject_mode=cl），不直接改打分用的表示
-            if self.sem_inject_mode == 'bias':
+            if self.sem_inject_mode == 'bias' and self.sem_inject_pos == 'out':
                 out = out + self.lam_sem[gids].unsqueeze(1) * self.sem_bias[gids]
         return out
 
