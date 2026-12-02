@@ -214,6 +214,8 @@ class RQFedRec(object):
         self.use_edge_rw = config.getboolean('train', 'use_edge_rw', fallback=False)
         self.edge_alpha = config.getfloat('train', 'edge_alpha', fallback=5.0)
         self.edge_beta = config.getfloat('train', 'edge_beta', fallback=0.0)
+        # 想法 D：跨级码补全（稀疏用户的细码用同群条件众数补全）
+        self.use_code_complete = config.getboolean('train', 'use_code_complete', fallback=False)
         self.max_neighbors = config.getint("train", "max_neighbors", fallback=20)
         self.out_degree = config.getint("train", "out_degree", fallback=10)  # 行为邻居数
 
@@ -390,10 +392,12 @@ class RQFedRec(object):
         只要各自码对应中心的方向接近，也会被判为邻居，因此召回更细。
         整个过程只用码和码本，服务器仍然不接触任何用户嵌入。
         """
+        src = self._codes_for_graph()
         gid_codes = {}
         for i in range(self.client_num):
             for uid, codes in self.client_user_codes[i].items():
-                gid_codes[self.user_offset[i] + uid] = codes
+                gid = self.user_offset[i] + uid
+                gid_codes[gid] = src.get(gid, codes)
 
         centers = [cb.weight.detach().cpu().numpy().astype(np.float32)
                    for cb in self.server_model.user_codebook]
@@ -463,10 +467,11 @@ class RQFedRec(object):
             return
 
         gid_codes, buckets = {}, {}
+        src = self._codes_for_graph()
         for i in range(self.client_num):
             for uid, codes in self.client_user_codes[i].items():
                 gid = self.user_offset[i] + uid
-                gid_codes[gid] = codes
+                gid_codes[gid] = src.get(gid, codes)
                 for lv in range(1, len(codes) + 1):
                     buckets.setdefault((lv, tuple(int(c) for c in codes[:lv])), []).append(gid)
 
@@ -565,6 +570,58 @@ class RQFedRec(object):
             k = min(self.hard_neg_topk, sim.shape[0] - 1)
             _, idx = sim.topk(k, dim=1)
         return idx.cpu().numpy()
+
+    def _codes_for_graph(self):
+        """返回用于建图的用户码；若启用想法 D，则对稀疏用户做跨级补全。
+
+        动机（来自实验）：稀疏用户的高阶码本质上是噪声，导致他们建不出可靠的语义邻居。
+        服务器已经掌握全部用户的码，可以统计 P(q_h | q_1)（跨级条件分布，纯码统计），
+        对度数低于中位数的用户，用条件众数替代其高阶码。
+        """
+        raw = {}
+        for i in range(self.client_num):
+            for uid, codes in self.client_user_codes[i].items():
+                raw[self.user_offset[i] + uid] = list(codes)
+
+        if not self.use_code_complete:
+            return raw
+
+        deg = {}
+        for i in range(self.client_num):
+            ds = self.dataset_list[i]
+            for uid in range(ds.user_num):
+                deg[self.user_offset[i] + uid] = int(ds.trainset[uid].sum())
+        if not deg:
+            return raw
+        med = float(np.median(list(deg.values())))
+
+        H = max(len(c) for c in raw.values())
+        # 统计 P(q_h | q_1) 的条件众数
+        mode = {}
+        for h in range(2, H + 1):
+            table = {}
+            for gid, c in raw.items():
+                if len(c) < h:
+                    continue
+                table.setdefault(int(c[0]), {})
+                table[int(c[0])][int(c[h - 1])] = table[int(c[0])].get(int(c[h - 1]), 0) + 1
+            mode[h] = {k: max(v.items(), key=lambda kv: kv[1])[0] for k, v in table.items()}
+
+        out = {}
+        n_fixed = 0
+        for gid, c in raw.items():
+            c2 = list(c)
+            if deg.get(gid, 0) < med:
+                for h in range(2, H + 1):
+                    if len(c2) >= h and h in mode and int(c2[0]) in mode[h]:
+                        new = mode[h][int(c2[0])]
+                        if new != int(c2[h - 1]):
+                            c2[h - 1] = new
+                            n_fixed += 1
+            out[gid] = c2
+        self.logger.info(
+            f"[complete] 稀疏用户跨级补全：中位度数 {med:.0f}，修正 {n_fixed} 个码位")
+        return out
 
     def build_proto_bank(self):
         """用纯码构建多粒度码桶原型（想法 A）。服务器不接触任何用户嵌入。"""
