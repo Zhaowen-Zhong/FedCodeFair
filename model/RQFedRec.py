@@ -71,6 +71,7 @@ class RQFedRec(BasicModel):
 
         # 本地图（LightGCN++ 主干）：A 为对称归一化邻接，[n_local, N]
         self.hist = None
+        self.A_w = None
         self._layer_cache = None
         self._cache_grad = False
 
@@ -145,6 +146,36 @@ class RQFedRec(BasicModel):
         self._layer_cache = None
         self._cache_grad = False
 
+    def set_edge_reweight(self, alpha=5.0, beta=0.0):
+        """想法 B：语义边剪枝。
+
+        用"用户码重建向量"与"物品码重建向量"的方向一致性给交互边加权：
+            w_ui = sigmoid(alpha * cos(u_tilde, i_tilde) + beta)
+        再与对称归一化邻接相乘并重新归一化。作用是把"误点/噪声边"压下去，
+        对稀疏用户尤其重要（他们的边更少，噪声占比更高）。
+        整个过程只用码本，无额外通信。
+        """
+        if self.hist is None:
+            return
+        with torch.no_grad():
+            codes = self.quantize_users().detach()
+            H = codes.shape[1]
+            du = sum(self.user_codebook[h](codes[:, h]) for h in range(H)) / H
+            di = sum(self.item_codebook[h](self.sid[:, h]) for h in range(self.sid.shape[1]))
+            di = di / self.sid.shape[1]
+            du = F.normalize(du, dim=1)
+            di = F.normalize(di, dim=1)
+            agree = torch.matmul(du, di.t())                 # [n_local, n_items]
+            w = torch.sigmoid(alpha * agree + beta)
+            a = self.hist * w
+            row = a.sum(dim=1, keepdim=True).clamp(min=1e-9)
+            self.A_w = a / row
+        self._layer_cache = None
+
+    def clear_edge_reweight(self):
+        self.A_w = None
+        self._layer_cache = None
+
     def invalidate_layers(self):
         """保留接口：现在不做层缓存，调用是空操作（防止外部代码报错）。"""
         return None
@@ -163,14 +194,15 @@ class RQFedRec(BasicModel):
         if self.hist is None:
             return None
         item_emb = self.embedding_item.weight
-        e1 = torch.matmul(self.hist, item_emb)
+        A = self.A_w if self.A_w is not None else self.hist
+        e1 = torch.matmul(A, item_emb)
         if self.gcn_layers >= 2:
             ar = torch.arange(self.num_users_local, device=self.device)
             gids_all = self.global_ids(ar)
             e0 = self.embedding_user(gids_all)
             if self.sem_inject_pos == 'layer0' and self.sem_bias is not None:
                 e0 = e0 + self.lam_sem[gids_all].unsqueeze(1) * self.sem_bias[gids_all]
-            e2 = torch.matmul(self.hist, torch.matmul(self.hist.t(), e0))
+            e2 = torch.matmul(A, torch.matmul(self.hist.t(), e0))
         else:
             e2 = torch.zeros_like(e1)
         return e1, e2
@@ -280,6 +312,38 @@ class RQFedRec(BasicModel):
 
     def global_ids(self, users):
         return users + self.user_offset
+
+    def set_proto_targets(self, pos_coarse, pos_fine, neg):
+        """接收服务器下发的"码桶原型"（只由码计算，不含任何用户嵌入）。
+
+        pos_coarse[gid]: 该用户一级码桶的原型
+        pos_fine[gid]:   该用户二级码桶的原型
+        neg:             其他桶的原型，作为跨客户端负样本
+        """
+        self.proto_pos_c = pos_coarse
+        self.proto_pos_f = pos_fine
+        self.proto_neg = neg
+
+    def proto_loss(self, users, tau=0.2):
+        """多粒度码桶原型对比（想法 A）。
+
+        动机（来自实验）：现有对比学习的负样本只来自同一客户端的少数用户，
+        信息量极低；且 LightGCN 的邻居权重由范数决定，无法表达"与谁同群"。
+        码桶原型由服务器用纯码计算，天然提供跨客户端的负样本与多粒度正样本。
+        """
+        if getattr(self, 'proto_pos_f', None) is None:
+            return torch.zeros((), device=self.device)
+        gids = self.global_ids(users)
+        z = F.normalize(self._user_repr(users), dim=1)
+
+        def infonce(pos):
+            pos = F.normalize(pos, dim=1)
+            neg = F.normalize(self.proto_neg, dim=1)
+            logits = torch.matmul(z, torch.cat([pos, neg], 0).t()) / tau
+            labels = torch.arange(z.size(0), device=z.device)
+            return F.cross_entropy(logits, labels)
+
+        return infonce(self.proto_pos_f[gids]) + 0.5 * infonce(self.proto_pos_c[gids])
 
     # ------------------------------------------------------------------ 损失
     def teacher_loss(self, users, items, label, weights=None):

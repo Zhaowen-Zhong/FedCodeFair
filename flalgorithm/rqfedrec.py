@@ -205,6 +205,15 @@ class RQFedRec(object):
         self.sem_agg_mode = config.get("train", "sem_agg_mode", fallback="mean")
         # 邻居召回方式：prefix=共享前缀精确匹配（旧）；center=用码本中心的余弦相似度召回
         self.graph_retrieval = config.get('train', 'graph_retrieval', fallback='prefix')
+        # 想法 A：多粒度码桶原型对比
+        self.use_proto_cl = config.getboolean('train', 'use_proto_cl', fallback=False)
+        self.proto_weight = config.getfloat('train', 'proto_weight', fallback=0.1)
+        self.proto_neg_num = config.getint('train', 'proto_neg_num', fallback=16)
+        self.proto_tau = config.getfloat('train', 'proto_tau', fallback=0.2)
+        # 想法 B：语义边剪枝（按码一致性重加权交互边）
+        self.use_edge_rw = config.getboolean('train', 'use_edge_rw', fallback=False)
+        self.edge_alpha = config.getfloat('train', 'edge_alpha', fallback=5.0)
+        self.edge_beta = config.getfloat('train', 'edge_beta', fallback=0.0)
         self.max_neighbors = config.getint("train", "max_neighbors", fallback=20)
         self.out_degree = config.getint("train", "out_degree", fallback=10)  # 行为邻居数
 
@@ -557,6 +566,58 @@ class RQFedRec(object):
             _, idx = sim.topk(k, dim=1)
         return idx.cpu().numpy()
 
+    def build_proto_bank(self):
+        """用纯码构建多粒度码桶原型（想法 A）。服务器不接触任何用户嵌入。"""
+        levels = (1, 2)
+        codes_by_gid = {}
+        for i in range(self.client_num):
+            for uid, codes in self.client_user_codes[i].items():
+                codes_by_gid[self.user_offset[i] + uid] = codes
+
+        n_users = max(codes_by_gid) + 1
+        dim = self.server_model.user_codebook[0].weight.shape[1]
+
+        pos_c = torch.zeros(n_users, dim, device=self.device)
+        pos_f = torch.zeros(n_users, dim, device=self.device)
+        buckets = {1: {}, 2: {}}
+        with torch.no_grad():
+            for gid, codes in codes_by_gid.items():
+                L = len(codes)
+                vecs = {}
+                for lv in levels:
+                    h = min(lv, L)
+                    c = torch.tensor([int(x) for x in codes[:h]], device=self.device).unsqueeze(0)
+                    vec = self.server_model.code_embedding(c).squeeze(0)
+                    key = (h, tuple(int(x) for x in codes[:h]))
+                    buckets[lv].setdefault(key, []).append(vec)
+                    vecs[lv] = key
+                pos_c[gid] = vecs[1]
+                pos_f[gid] = vecs[2]
+
+            proto = {lv: {} for lv in levels}
+            for lv in levels:
+                for key, vs in buckets[lv].items():
+                    proto[lv][key] = torch.stack(vs).mean(0)
+
+            for gid, codes in codes_by_gid.items():
+                L = len(codes)
+                for lv in levels:
+                    h = min(lv, L)
+                    key = (h, tuple(int(x) for x in codes[:h]))
+                    v = proto[lv][key]
+                    if lv == 1:
+                        pos_c[gid] = v
+                    else:
+                        pos_f[gid] = v
+
+            all_fine = list(proto[2].values())
+            m = min(self.proto_neg_num, len(all_fine))
+            idx = torch.randperm(len(all_fine), device=self.device)[:m]
+            neg = torch.stack([all_fine[int(j)] for j in idx])
+
+        self.proto_pos_c, self.proto_pos_f, self.proto_neg = pos_c, pos_f, neg
+        self.logger.info(f"[proto] 桶原型: 一级 {len(proto[1])} 个, 二级 {len(proto[2])} 个, 负样本 {m} 个")
+
     def compute_neighbor_bias(self):
         """R4：服务器用"码重建"生成匿名邻居嵌入并下发（不下发原始 embedding）。
 
@@ -669,6 +730,13 @@ class RQFedRec(object):
             # 基线机制：物品 embedding 由（更新后的）物品码本重建
             self.client_model[i].teacher_update()
             self.client_model[i].set_neighbor_bias(self.neighbor_bias[i], median_degree=median_degree)
+            if self.use_edge_rw:
+                self.client_model[i].set_edge_reweight(self.edge_alpha, self.edge_beta)
+            else:
+                self.client_model[i].clear_edge_reweight()
+            if self.use_proto_cl and hasattr(self, 'proto_pos_c'):
+                self.client_model[i].set_proto_targets(
+                    self.proto_pos_c, self.proto_pos_f, self.proto_neg)
 
     # ------------------------------------------------------------------ 本地训练
     def train_client_model(self):
@@ -716,6 +784,11 @@ class RQFedRec(object):
                             rep_loss = model.fairness_representation_soft(
                                 uniq_f, groups[uniq_f])
                             total_loss = total_loss + self.fair_rep_weight * rep_loss
+
+                        if self.use_proto_cl:
+                            uniq_p = torch.unique(batch_users)
+                            total_loss = total_loss + self.proto_weight * model.proto_loss(
+                                uniq_p, tau=self.proto_tau)
 
                         if self.use_cl:
                             uniq = torch.unique(batch_users)
@@ -1178,6 +1251,8 @@ class RQFedRec(object):
 
             self.match_behavior_neighbors()
             self.compute_neighbor_bias()
+            if self.use_proto_cl:
+                self.build_proto_bank()
 
             self.client_download()
             self.logger.info(f"Finish download in {(time.time() - start_time):.2f}s")
