@@ -203,6 +203,8 @@ class RQFedRec(object):
         # 语义邻居聚合方式：mean=邻居表示直接平均（旧）；code=码节点级聚合（每级取邻居众数码的中心）；
         # code_delta=只注入"邻居众数码与自身码不同"的那一级的差值方向
         self.sem_agg_mode = config.get("train", "sem_agg_mode", fallback="mean")
+        # 邻居召回方式：prefix=共享前缀精确匹配（旧）；center=用码本中心的余弦相似度召回
+        self.graph_retrieval = config.get('train', 'graph_retrieval', fallback='prefix')
         self.max_neighbors = config.getint("train", "max_neighbors", fallback=20)
         self.out_degree = config.getint("train", "out_degree", fallback=10)  # 行为邻居数
 
@@ -372,6 +374,69 @@ class RQFedRec(object):
             return True
         return self.epoch_i % self.meta_upload_interval == 0
 
+    def _build_graph_by_center(self):
+        """用"码本中心的余弦相似度"召回语义邻居。
+
+        与前缀精确匹配相比，这里用到码本的几何结构：两个用户即使没有共享同一个码，
+        只要各自码对应中心的方向接近，也会被判为邻居，因此召回更细。
+        整个过程只用码和码本，服务器仍然不接触任何用户嵌入。
+        """
+        gid_codes = {}
+        for i in range(self.client_num):
+            for uid, codes in self.client_user_codes[i].items():
+                gid_codes[self.user_offset[i] + uid] = codes
+
+        centers = [cb.weight.detach().cpu().numpy().astype(np.float32)
+                   for cb in self.server_model.user_codebook]
+        H = len(centers)
+        dim = centers[0].shape[1]
+        n_users = max(gid_codes) + 1
+
+        vecs = np.zeros((n_users, dim), dtype=np.float32)
+        for gid, codes in gid_codes.items():
+            L = min(H, len(codes))
+            acc = np.zeros(dim, dtype=np.float32)
+            for h in range(L):
+                acc += centers[h][int(codes[h])]
+            vecs[gid] = acc / max(L, 1)
+        vecs /= np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-9)
+
+        sim = vecs @ vecs.T
+        np.fill_diagonal(sim, -2.0)
+
+        k = int(min(2 * self.max_neighbors, max(n_users - 1, 1)))
+        part = np.argpartition(-sim, k - 1, axis=1)[:, :k]
+
+        first, second, n1, n2, isolated = {}, {}, 0, 0, 0
+        for gid in gid_codes:
+            order = part[gid][np.argsort(-sim[gid, part[gid]])]
+            first[gid] = [int(x) for x in order[:self.max_neighbors]]
+            second[gid] = [int(x) for x in order[self.max_neighbors:k]]
+            n1 += len(first[gid])
+            n2 += len(second[gid])
+            if not first[gid]:
+                isolated += 1
+
+        self.semantic_neighbors = []
+        for i in range(self.client_num):
+            d = {}
+            for uid in self.client_user_codes[i]:
+                gid = self.user_offset[i] + uid
+                d[uid] = {'first': first.get(gid, []), 'second': second.get(gid, [])}
+            self.semantic_neighbors.append(d)
+
+        total = max(len(gid_codes), 1)
+        self.graph_stats = {
+            'avg_first': n1 / total,
+            'avg_second': n2 / total,
+            'isolated_ratio': isolated / total,
+            'num_buckets': n_users,
+            'largest_bucket': 0,
+        }
+        self.logger.info(
+            f"Code graph (center-similarity): avg 1-hop {n1 / total:.2f}, "
+            f"avg 2-hop {n2 / total:.2f}, isolated {isolated / total:.1%}")
+
     def build_code_cooccurrence_graph(self):
         """R2：按码级分层的用户-码二部图，共享前缀判语义邻居，并做多级跳转。
 
@@ -384,6 +449,10 @@ class RQFedRec(object):
         高隐私用户（H_u 小）和细粒度下孤立用户：逐级回退，直到找到邻居为止，
         避免 40% 的高隐私用户被完全孤立。
         """
+        if getattr(self, 'graph_retrieval', 'prefix') == 'center':
+            self._build_graph_by_center()
+            return
+
         gid_codes, buckets = {}, {}
         for i in range(self.client_num):
             for uid, codes in self.client_user_codes[i].items():
