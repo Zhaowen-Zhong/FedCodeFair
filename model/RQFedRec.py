@@ -258,6 +258,7 @@ class RQFedRec(BasicModel):
         lb = torch.zeros(G, device=self.device)
         ls = torch.zeros(G, device=self.device)
         ent_v = torch.zeros(G, device=self.device)
+        c1 = torch.zeros(G, dtype=torch.long, device=self.device)
 
         for gid, item in bias_dict.items():
             gid = int(gid)
@@ -269,17 +270,17 @@ class RQFedRec(BasicModel):
             deg = float(item.get('degree', 1.0))
             ent_v[gid] = e
             w = self._layer_weights(e)
-            code1 = item.get('code', None)
-            if self.bucket_mix is not None and code1 is not None:
-                off = self.bucket_mix(torch.tensor(int(code1), device=self.device))
-                w = torch.softmax(torch.log(w + 1e-8) + off, dim=0)
             a[gid], b[gid], c[gid] = w[0], w[1], w[2]
+            _c1 = item.get('code', None)
+            if _c1 is not None:
+                c1[gid] = int(_c1)
             lb[gid], ls[gid] = self._sparse_channel_weights(deg)
 
         self.sem_bias, self.beh_bias = sem, beh
         self.alpha, self.beta, self.gamma = a, b, c
         self.lam_beh, self.lam_sem = lb, ls
         self.user_entropy = ent_v
+        self.user_code1 = c1
         self.invalidate_layers()
 
     def clear_neighbor_bias(self):
@@ -308,9 +309,15 @@ class RQFedRec(BasicModel):
                     # 还没有邻居信息时，三层等权（消融 w/o 图 时也走这里）
                     out = (e0 + e1[users_local] + e2[users_local]) / 3.0
                 else:
-                    out = (self.alpha[gids].unsqueeze(1) * e0
-                           + self.beta[gids].unsqueeze(1) * e1[users_local]
-                           + self.gamma[gids].unsqueeze(1) * e2[users_local])
+                    a_, b_, c_ = self.alpha[gids], self.beta[gids], self.gamma[gids]
+                    if self.bucket_mix is not None and getattr(self, 'user_code1', None) is not None:
+                        base = torch.stack([a_, b_, c_], dim=1)
+                        off = self.bucket_mix(self.user_code1[gids])
+                        w = torch.softmax(torch.log(base + 1e-8) + off, dim=1)
+                        a_, b_, c_ = w[:, 0], w[:, 1], w[:, 2]
+                    out = (a_.unsqueeze(1) * e0
+                           + b_.unsqueeze(1) * e1[users_local]
+                           + c_.unsqueeze(1) * e2[users_local])
 
         if self.sem_bias is not None:
             out = out + self.lam_beh[gids].unsqueeze(1) * self.beh_bias[gids]
