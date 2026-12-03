@@ -72,10 +72,14 @@ class RQFedRec(BasicModel):
         # 本地图（LightGCN++ 主干）：A 为对称归一化邻接，[n_local, N]
         self.hist = None
         self.A_w = None
+        self.bucket_mix = None
         self._layer_cache = None
         self._cache_grad = False
 
         self.item_codebook = nn.ModuleList()
+        # Idea C: code-conditioned propagation weights (per level-1 code bucket)
+        self.bucket_mix = nn.Embedding(num_embeddings=self.user_cluster_num, embedding_dim=3)
+        nn.init.zeros_(self.bucket_mix.weight)
         self.user_codebook = nn.ModuleList()
 
     def init_codebook(self, sid, cluster_num, user_cluster_num=64,
@@ -264,6 +268,10 @@ class RQFedRec(BasicModel):
             deg = float(item.get('degree', 1.0))
             ent_v[gid] = e
             w = self._layer_weights(e)
+            code1 = item.get('code', None)
+            if self.bucket_mix is not None and code1 is not None:
+                off = self.bucket_mix(torch.tensor(int(code1), device=self.device))
+                w = torch.softmax(torch.log(w + 1e-8) + off, dim=0)
             a[gid], b[gid], c[gid] = w[0], w[1], w[2]
             lb[gid], ls[gid] = self._sparse_channel_weights(deg)
 

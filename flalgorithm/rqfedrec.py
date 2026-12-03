@@ -216,6 +216,8 @@ class RQFedRec(object):
         self.edge_beta = config.getfloat('train', 'edge_beta', fallback=0.0)
         # 想法 D：跨级码补全（稀疏用户的细码用同群条件众数补全）
         self.use_code_complete = config.getboolean('train', 'use_code_complete', fallback=False)
+        # Idea C: code-conditioned propagation weights
+        self.use_code_cond = config.getboolean('train', 'use_code_cond', fallback=False)
         self.max_neighbors = config.getint("train", "max_neighbors", fallback=20)
         self.out_degree = config.getint("train", "out_degree", fallback=10)  # 行为邻居数
 
@@ -299,6 +301,8 @@ class RQFedRec(object):
         self.server_paramname = [
             'user_codebook.' + str(h) + '.weight' for h in range(self.user_sid_length)] + [
             'item_codebook.' + str(h) + '.weight' for h in range(self.sid_length)]
+        if getattr(self, 'use_code_cond', False):
+            self.server_paramname = self.server_paramname + ['bucket_mix.weight']
         self.download_paramname = self.server_paramname + ['sid']
 
         self.early_stopper = EarlyStopper_base(num_trials=self.early_stop_num,
@@ -764,7 +768,9 @@ class RQFedRec(object):
                             weights.append(0.5)
                         wsum = sum(weights)
                         sem_vec = sum(p * w for p, w in zip(parts, weights)) / wsum
+                _codes = self.client_user_codes[i].get(uid)
                 bias[self.user_offset[i] + uid] = {
+                    'code': int(_codes[0]) if _codes is not None and len(_codes) > 0 else 0,
                     'sem': sem_vec,
                     'beh': beh_vec,
                     'entropy': self._user_entropy(i, uid) if self.use_entropy_weight else 0.5,
