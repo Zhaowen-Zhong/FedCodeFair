@@ -222,6 +222,9 @@ class RQFedRec(CodeGraphMixin):
         # 冷启动：用图（语义邻居）做初始化，并随适应步数衰减
         self.cold_graph_init = config.getboolean('train', 'cold_graph_init', fallback=False)
         self.cold_graph_decay = config.getboolean('train', 'cold_graph_decay', fallback=True)
+        # 基础管线：蒸馏损失形式与学习率调度
+        self.distill_loss = config.get('train', 'distill_loss', fallback='mse')
+        self.lr_schedule = config.get('train', 'lr_schedule', fallback='const')
         self.max_neighbors = config.getint("train", "max_neighbors", fallback=20)
         self.out_degree = config.getint("train", "out_degree", fallback=10)  # 行为邻居数
 
@@ -275,6 +278,7 @@ class RQFedRec(CodeGraphMixin):
             model = get_model(model_dict, self.dataset_list[i],
                               num_users_global=self.num_users_global,
                               user_offset=self.dataset_list[i].user_offset)
+            model.distill_loss = getattr(self, 'distill_loss', 'mse')
             model.init_codebook(self.sids, self.cluster_num,
                                 self.user_cluster_num, self.user_sid_length, init_user_cb)
             model = model.to(self.device)
@@ -1105,8 +1109,22 @@ class RQFedRec(CodeGraphMixin):
         return results
 
     # ------------------------------------------------------------------ 主循环
+    def _apply_lr_schedule(self, epoch_i):
+        """余弦退火：把各客户端优化器的 lr 按 cos 曲线衰减。"""
+        base_lr = self.lr
+        frac = min(1.0, epoch_i / max(1, self.epoch - 1))
+        cur = 0.5 * base_lr * (1.0 + math.cos(math.pi * frac))
+        for opt in self.teacher_optimizer:
+            for g in opt.param_groups:
+                g['lr'] = cur
+
     def fit(self):
+        if getattr(self, 'lr_schedule', 'const') == 'cosine':
+            self._apply_lr_schedule(0)
+
         for epoch_i in range(self.epoch):
+            if getattr(self, 'lr_schedule', 'const') == 'cosine':
+                self._apply_lr_schedule(epoch_i)
             start_time = time.time()
             self.epoch_i = epoch_i
 

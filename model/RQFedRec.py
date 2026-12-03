@@ -77,6 +77,7 @@ class RQFedRec(BasicModel):
         self._cache_grad = False
 
         self.item_codebook = nn.ModuleList()
+        self.distill_loss = getattr(self, 'distill_loss', 'mse')
         self.user_codebook = nn.ModuleList()
 
     def init_codebook(self, sid, cluster_num, user_cluster_num=64,
@@ -378,9 +379,19 @@ class RQFedRec(BasicModel):
         return F.binary_cross_entropy(scores, label, reduction='none')
 
     def student_loss(self, users, items, label):
+        """物品表示蒸馏损失。
+
+        distill_loss='mse'     : 原实现，逐元素均方误差（对齐幅度）
+        distill_loss='cosine'  : 1 - 余弦相似度（只对齐方向，对尺度不敏感）
+        方向对齐通常更适合"码重建"这种只保留相对关系的场景。
+        """
         student_items_emb = self.get_item_emb(items)
-        teacher_items_emb = self.embedding_item(items)
-        return self.MSEloss(teacher_items_emb.detach(), student_items_emb)
+        teacher_items_emb = self.embedding_item(items).detach()
+        if getattr(self, 'distill_loss', 'mse') == 'cosine':
+            s = torch.nn.functional.normalize(student_items_emb, dim=1)
+            t_ = torch.nn.functional.normalize(teacher_items_emb, dim=1)
+            return (1.0 - (s * t_).sum(dim=1)).mean()
+        return self.MSEloss(teacher_items_emb, student_items_emb)
 
     def getUsersRating(self, users, items):
         u = torch.tensor([int(users)], device=self.device)
