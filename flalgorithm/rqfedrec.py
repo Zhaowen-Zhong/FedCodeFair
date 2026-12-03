@@ -222,6 +222,10 @@ class RQFedRec(CodeGraphMixin):
         # 冷启动：用图（语义邻居）做初始化，并随适应步数衰减
         self.cold_graph_init = config.getboolean('train', 'cold_graph_init', fallback=False)
         self.cold_graph_decay = config.getboolean('train', 'cold_graph_decay', fallback=True)
+        # 冷启动起点策略：none=无先验（未训练嵌入）/ global=全体用户均值（标准微调基线）/ graph=码图
+        self.cold_init_strategy = config.get('train', 'cold_init', fallback='none')
+        if self.cold_graph_init:
+            self.cold_init_strategy = 'graph'
         # 基础管线：蒸馏损失形式与学习率调度
         self.distill_loss = config.get('train', 'distill_loss', fallback='mse')
         self.lr_schedule = config.get('train', 'lr_schedule', fallback='const')
@@ -1077,7 +1081,12 @@ class RQFedRec(CodeGraphMixin):
                         continue
                     gid = int(model.user_offset + uid)
                     base_vec = None
-                    if self.cold_graph_init and getattr(model, 'sem_bias', None) is not None:
+                    if self.cold_init_strategy == 'global':
+                        with torch.no_grad():
+                            ar = torch.arange(model.num_users_local, device=self.device)
+                            all_repr = model._user_repr(ar)
+                            base_vec = all_repr.mean(dim=0, keepdim=True)
+                    elif self.cold_init_strategy == 'graph' and getattr(model, 'sem_bias', None) is not None:
                         # 先取"不含图"的基础表示
                         saved_mode = model.sem_inject_mode
                         model.sem_inject_mode = 'none'
