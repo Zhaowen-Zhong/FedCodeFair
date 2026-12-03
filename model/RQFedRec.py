@@ -77,9 +77,6 @@ class RQFedRec(BasicModel):
         self._cache_grad = False
 
         self.item_codebook = nn.ModuleList()
-        # Idea C: code-conditioned propagation weights (per level-1 code bucket)
-        self.bucket_mix = nn.Embedding(num_embeddings=self.user_cluster_num, embedding_dim=3)
-        nn.init.zeros_(self.bucket_mix.weight)
         self.user_codebook = nn.ModuleList()
 
     def init_codebook(self, sid, cluster_num, user_cluster_num=64,
@@ -102,6 +99,10 @@ class RQFedRec(BasicModel):
 
         self.user_sid_length = int(user_sid_length or self.sid_length)
         self.user_cluster_num = int(user_cluster_num)
+
+        # Idea C: code-conditioned propagation weights (per level-1 code bucket)
+        self.bucket_mix = nn.Embedding(num_embeddings=self.user_cluster_num, embedding_dim=3)
+        nn.init.zeros_(self.bucket_mix.weight)
         self.user_codebook = nn.ModuleList()
         for level in range(self.user_sid_length):
             codebook = nn.Embedding(num_embeddings=self.user_cluster_num,
