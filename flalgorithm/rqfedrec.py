@@ -218,6 +218,9 @@ class RQFedRec(object):
         self.use_code_complete = config.getboolean('train', 'use_code_complete', fallback=False)
         # Idea C: code-conditioned propagation weights
         self.use_code_cond = config.getboolean('train', 'use_code_cond', fallback=False)
+        # 冷启动：用图（语义邻居）做初始化，并随适应步数衰减
+        self.cold_graph_init = config.getboolean('train', 'cold_graph_init', fallback=False)
+        self.cold_graph_decay = config.getboolean('train', 'cold_graph_decay', fallback=True)
         self.max_neighbors = config.getint("train", "max_neighbors", fallback=20)
         self.out_degree = config.getint("train", "out_degree", fallback=10)  # 行为邻居数
 
@@ -1260,9 +1263,25 @@ class RQFedRec(object):
                     support = ds.cold_support.get(uid)
                     if support is None or len(support) < 2:
                         continue
+                    gid = int(model.user_offset + uid)
+                    base_vec = None
+                    if self.cold_graph_init and getattr(model, 'sem_bias', None) is not None:
+                        # 先取"不含图"的基础表示
+                        saved_mode = model.sem_inject_mode
+                        model.sem_inject_mode = 'none'
+                        with torch.no_grad():
+                            base_vec = model._user_repr(
+                                torch.tensor([int(uid)], device=self.device)).detach()
+                        model.sem_inject_mode = saved_mode
+                        # 再按当前步数衰减地注入图先验
+                        eg = model.sem_bias[gid].unsqueeze(0)
+                        lam = float(model.lam_sem[gid])
+                        rho = (steps / float(max(steps_list))) if self.cold_graph_decay else 0.0
+                        base_vec = base_vec + (1.0 - rho) * lam * eg
                     emb = model.adapt_user(
                         uid, torch.tensor(support, dtype=torch.long, device=self.device),
-                        steps=steps, lr=self.cold_lr, temperature=self.meta_temperature)
+                        steps=steps, lr=self.cold_lr, temperature=self.meta_temperature,
+                        base_vec=base_vec)
                     # adapt_user 返回形状为 [1, d]（因为 _user_repr 带 batch 维），
                     # 必须先压平，否则下面用物品下标去索引第 0 维会越界（CUDA 断言崩溃）
                     emb = emb.reshape(-1)

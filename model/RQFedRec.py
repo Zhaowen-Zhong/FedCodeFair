@@ -555,7 +555,7 @@ class RQFedRec(BasicModel):
         scale = dist.std(dim=2, keepdim=True).clamp(min=1e-6)
         return -(dist - dmin) / scale
 
-    def adapt_user(self, user_local, items, steps=3, lr=0.01, temperature=1.0):
+    def adapt_user(self, user_local, items, steps=3, lr=0.01, temperature=1.0, base_vec=None):
         """R21 冷启动：只给少量支持交互，用内循环快速适应。
 
         关键修复：排序**必须**基于用户训练好的表示，只把"适应产生的增量"叠加上去。
@@ -564,7 +564,10 @@ class RQFedRec(BasicModel):
         centers = torch.stack([c.weight for c in self.user_codebook]).detach()
         H, K, d = centers.shape
         with torch.no_grad():
-            base = self._user_repr(torch.tensor([int(user_local)], device=self.device)).detach()
+            if base_vec is not None:
+                base = base_vec.detach()
+            else:
+                base = self._user_repr(torch.tensor([int(user_local)], device=self.device)).detach()
 
         flat = centers.reshape(H * K, d)
         logits = self._code_logits(base, centers).squeeze(0)
