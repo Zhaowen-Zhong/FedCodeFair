@@ -393,6 +393,38 @@ class RQFedRec(BasicModel):
             return (1.0 - (s * t_).sum(dim=1)).mean()
         return self.MSEloss(teacher_items_emb, student_items_emb)
 
+    def set_virtual_items(self, uid2items, max_m=5):
+        """想法 J：把"同桶其他客户端喜欢的物品"作为虚拟正样本。
+
+        uid2items: {local_user_id: [local_item_id, ...]}
+        """
+        U = self.num_users_local
+        vi = torch.full((U, max_m), -1, dtype=torch.long, device=self.device)
+        for u, items in uid2items.items():
+            for j, it in enumerate(items[:max_m]):
+                vi[int(u), j] = int(it)
+        self.virtual_items = vi
+
+    def virtual_loss(self, users, max_m=5):
+        """对含虚拟正样本的用户计算 BPR 损失（其余用户不参与）。"""
+        vi = getattr(self, 'virtual_items', None)
+        if vi is None or vi.numel() == 0:
+            return None
+        uu = users.to(self.device)
+        pos = vi[uu]                                  # [B, M]
+        valid = pos >= 0
+        if not bool(valid.any()):
+            return None
+        u_emb = self._user_repr(uu)                   # [B, d]
+        p_emb = self.embedding_item(pos.clamp(min=0))  # [B, M, d]
+        n_emb = self.embedding_item(torch.randint(0, self.num_items, (pos.shape[0], max_m),
+                                                  device=self.device))
+        pos_s = (u_emb.unsqueeze(1) * p_emb).sum(-1)
+        neg_s = (u_emb.unsqueeze(1) * n_emb).sum(-1)
+        diff = pos_s - neg_s
+        loss = -torch.nn.functional.logsigmoid(diff)[valid].mean()
+        return loss
+
     def getUsersRating(self, users, items):
         u = torch.tensor([int(users)], device=self.device)
         users_emb = self._user_repr(u)

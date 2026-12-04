@@ -230,6 +230,12 @@ class RQFedRec(CodeGraphMixin):
         self.use_client_cluster = config.getboolean('train', 'use_client_cluster', fallback=False)
         self.n_client_clusters = config.getint('train', 'n_client_clusters', fallback=8)
         self.client_cluster = None
+        # 想法 J：码桶虚拟交互（跨客户端、带 DP 噪声）
+        self.use_virtual_items = config.getboolean('train', 'use_virtual_items', fallback=False)
+        self.virtual_topm = config.getint('train', 'virtual_topm', fallback=5)
+        self.virtual_weight = config.getfloat('train', 'virtual_weight', fallback=0.1)
+        self.virtual_sigma = config.getfloat('train', 'virtual_sigma', fallback=1.0)
+        self.bucket_top = None
         self.cluster_item_cb = None
         if self.cold_graph_init:
             self.cold_init_strategy = 'graph'
@@ -383,6 +389,27 @@ class RQFedRec(CodeGraphMixin):
     def client_init(self):
         sd = self.server_model.state_dict()
         for i in range(self.client_num):
+            if self.use_virtual_items and self.bucket_top:
+                t2i = {}
+                if getattr(self, '_item_tokens', None) is not None:
+                    t2i = {tok: it for it, tok in enumerate(self._item_tokens)}
+                per = {}
+                seen_all = self.dataset_list[i].trainset
+                for uid, c in self.client_user_codes[i].items():
+                    b = int(c[0]) if len(c) > 0 else -1
+                    seen = set(np.nonzero(seen_all[uid])[0].tolist())
+                    picked = []
+                    for tok in self.bucket_top.get(b, []):
+                        it = t2i.get(tok)
+                        if it is not None and it not in seen:
+                            picked.append(it)
+                        if len(picked) >= self.virtual_topm:
+                            break
+                    if picked:
+                        per[int(uid)] = picked
+                if per:
+                    self.client_model[i].set_virtual_items(per, self.virtual_topm)
+
             private_state = {k: sd[k] for k in self.download_paramname}
             if self.use_client_cluster and self.cluster_item_cb is not None:
                 cbmap = self.cluster_item_cb.get(int(self.client_cluster[i]))
@@ -705,6 +732,11 @@ class RQFedRec(CodeGraphMixin):
                                 icl = model.contrastive_loss(iv1, iv2)
                                 total_loss = total_loss + self.item_cl_weight * icl
 
+                        if self.use_virtual_items:
+                            vl = model.virtual_loss(torch.unique(batch_users), self.virtual_topm)
+                            if vl is not None:
+                                total_loss = total_loss + self.virtual_weight * vl
+
                         self.teacher_optimizer[i].zero_grad()
                         total_loss.backward()
                         self.teacher_optimizer[i].step()
@@ -777,7 +809,7 @@ class RQFedRec(CodeGraphMixin):
         """客户端上传：用户码序列（H_u 前缀）+ 本地码本 + 加密物品 token + LDP 元梯度。"""
         self.client_user_codes = []
         self.pending_tokens = []
-        upload = {'user_cb': [], 'item_cb': [], 'meta': [], 'n_users': [], 'tokens': []}
+        upload = {'user_cb': [], 'item_cb': [], 'meta': [], 'n_users': [], 'tokens': [], 'bucket_cnt': []}
 
         bits_codes = bits_cb = bits_meta = bits_token = 0
         sync_cb = self._should_sync_codebook()
@@ -794,6 +826,19 @@ class RQFedRec(CodeGraphMixin):
                 per_user[uid] = codes[uid][:hu]
                 bits_codes += int(hu) * math.ceil(math.log2(max(self.user_cluster_num, 2)))
             self.client_user_codes.append(per_user)
+
+            if self.use_virtual_items:
+                if getattr(self, '_item_tokens', None) is None:
+                    self._item_tokens = encrypt_ids(list(range(self.dataset_list[i].trainset.shape[1])))
+                bk = {}
+                ts_i = self.dataset_list[i].trainset
+                for uid in range(codes.shape[0]):
+                    b = int(codes[uid][0])
+                    d = bk.setdefault(b, {})
+                    for it in np.nonzero(ts_i[uid])[0].tolist():
+                        tok = self._item_tokens[int(it)]
+                        d[tok] = d.get(tok, 0) + 1
+                upload['bucket_cnt'].append(bk)
 
             upload['user_cb'].append([c.weight.detach().clone() for c in model.user_codebook] if sync_cb else None)
             # 物品码本每轮都传：它是模型本体，download 时要用它重建物品 embedding
@@ -926,6 +971,30 @@ class RQFedRec(CodeGraphMixin):
                     acc = cb if acc is None else acc + cb
                 per_name[name] = acc
             out[int(c)] = per_name
+        return out
+
+    def _aggregate_bucket_items(self, upload, accepted):
+        """想法 J：聚合各客户端的桶级物品计数，加 Laplace 噪声后取 top-M。"""
+        idx = [i for i in range(self.client_num) if accepted[i]] or list(range(self.client_num))
+        agg = {}
+        for i in idx:
+            src = upload['bucket_cnt'][i] if i < len(upload['bucket_cnt']) else {}
+            for b, d in src.items():
+                tgt = agg.setdefault(int(b), {})
+                for tok, c in d.items():
+                    tgt[tok] = tgt.get(tok, 0) + int(c)
+        rng = np.random.default_rng(0)
+        out = {}
+        for b, d in agg.items():
+            noisy = {}
+            for tok, c in d.items():
+                if c < 2:
+                    continue
+                noisy[tok] = c + float(rng.laplace(0.0, max(self.virtual_sigma, 1e-6)))
+            keep = [tok for tok, v in sorted(noisy.items(), key=lambda kv: -kv[1])
+                    if v > 0][: self.virtual_topm * 2]
+            if keep:
+                out[b] = keep
         return out
 
     def aggregate_codebooks(self, upload, accepted):
@@ -1217,6 +1286,8 @@ class RQFedRec(CodeGraphMixin):
                 self.aggregate_codebooks(upload, accepted)
             if self.use_client_cluster:
                 self.cluster_item_cb = self._aggregate_cluster_item_cb(upload, accepted)
+            if self.use_virtual_items:
+                self.bucket_top = self._aggregate_bucket_items(upload, accepted)
             self.aggregate_meta(upload, accepted)
             self.apply_trimmed_mean_guard()
 
