@@ -226,6 +226,11 @@ class RQFedRec(CodeGraphMixin):
         self.cold_init_strategy = config.get('train', 'cold_init', fallback='none')
         # 组合先验：先验 = 全局均值 + λ·码图邻居（cold_init=global_graph 时生效）
         self.cold_graph_lambda = config.getfloat('train', 'cold_graph_lambda', fallback=1.0)
+        # 想法 F：码级客户端聚类（服务器只用整数码给客户端分组）
+        self.use_client_cluster = config.getboolean('train', 'use_client_cluster', fallback=False)
+        self.n_client_clusters = config.getint('train', 'n_client_clusters', fallback=8)
+        self.client_cluster = None
+        self.cluster_item_cb = None
         if self.cold_graph_init:
             self.cold_init_strategy = 'graph'
         # 基础管线：蒸馏损失形式与学习率调度
@@ -376,8 +381,15 @@ class RQFedRec(CodeGraphMixin):
         return float(np.mean(ents))
 
     def client_init(self):
+        sd = self.server_model.state_dict()
         for i in range(self.client_num):
-            private_state = {k: self.server_model.state_dict()[k] for k in self.download_paramname}
+            private_state = {k: sd[k] for k in self.download_paramname}
+            if self.use_client_cluster and self.cluster_item_cb is not None:
+                cbmap = self.cluster_item_cb.get(int(self.client_cluster[i]))
+                if cbmap:
+                    for k, v in cbmap.items():
+                        if k in private_state:
+                            private_state[k] = v
             self.client_model[i].load_state_dict(private_state, strict=False)
 
     def _should_sync_codebook(self):
@@ -874,6 +886,48 @@ class RQFedRec(CodeGraphMixin):
             used[j] = True
         return torch.tensor(order, device=d.device)
 
+    def _update_client_clusters(self):
+        """用客户端上传的用户码直方图做聚类（服务器不接触任何连续表示）。"""
+        if not self.client_user_codes:
+            return
+        K = max(self.user_cluster_num, 2)
+        sig = np.zeros((self.client_num, K), dtype=np.float32)
+        for i, per_user in enumerate(self.client_user_codes):
+            for uid, c in per_user.items():
+                if len(c) > 0:
+                    sig[i, int(c[0]) % K] += 1.0
+            s = sig[i].sum()
+            if s > 0:
+                sig[i] /= s
+        n_cl = int(min(max(2, self.n_client_clusters), max(2, self.client_num // 3)))
+        try:
+            from sklearn.cluster import KMeans
+            lab = KMeans(n_clusters=n_cl, n_init=5, random_state=0).fit_predict(sig)
+        except Exception:
+            lab = np.zeros(self.client_num, dtype=int)
+        self.client_cluster = [int(x) for x in lab]
+        self.logger.info(f"[cluster] 码级客户端聚类完成：{n_cl} 个簇，分布 {np.bincount(lab).tolist()}")
+
+    def _aggregate_cluster_item_cb(self, upload, accepted):
+        """按簇聚合物品码本，得到每个簇一份码本。"""
+        idx_all = [i for i in range(self.client_num) if accepted[i]] or list(range(self.client_num))
+        names = [n for n in self.server_paramname if n.startswith('item_codebook')]
+        if not names or self.client_cluster is None:
+            return None
+        out = {}
+        for c in set(self.client_cluster[i] for i in idx_all):
+            members = [i for i in idx_all if self.client_cluster[i] == c]
+            wsum = sum(upload['n_users'][i] for i in members) or 1
+            per_name = {}
+            for h, name in enumerate(names):
+                acc, wl = None, []
+                for i in members:
+                    cb = upload['item_cb'][i][h].to(self.device) * (upload['n_users'][i] / wsum)
+                    acc = cb if acc is None else acc + cb
+                per_name[name] = acc
+            out[int(c)] = per_name
+        return out
+
     def aggregate_codebooks(self, upload, accepted):
         """R1：簇对齐 + 加权聚合（Trimmed-Mean）+ 广播。
 
@@ -1157,8 +1211,12 @@ class RQFedRec(CodeGraphMixin):
             accepted, kls = self.detect_anomalies()
 
             # 物品码本每轮都要聚合（模型本体）；用户码本只在 sync 轮聚合
+            if self.use_client_cluster:
+                self._update_client_clusters()
             if self.use_item_codebook_agg or self.use_codebook_agg:
                 self.aggregate_codebooks(upload, accepted)
+            if self.use_client_cluster:
+                self.cluster_item_cb = self._aggregate_cluster_item_cb(upload, accepted)
             self.aggregate_meta(upload, accepted)
             self.apply_trimmed_mean_guard()
 
