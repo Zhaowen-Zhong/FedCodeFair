@@ -224,6 +224,8 @@ class RQFedRec(CodeGraphMixin):
         self.cold_graph_decay = config.getboolean('train', 'cold_graph_decay', fallback=True)
         # 冷启动起点策略：none=无先验（未训练嵌入）/ global=全体用户均值（标准微调基线）/ graph=码图
         self.cold_init_strategy = config.get('train', 'cold_init', fallback='none')
+        # 组合先验：先验 = 全局均值 + λ·码图邻居（cold_init=global_graph 时生效）
+        self.cold_graph_lambda = config.getfloat('train', 'cold_graph_lambda', fallback=1.0)
         if self.cold_graph_init:
             self.cold_init_strategy = 'graph'
         # 基础管线：蒸馏损失形式与学习率调度
@@ -1086,7 +1088,7 @@ class RQFedRec(CodeGraphMixin):
                             ar = torch.arange(model.num_users_local, device=self.device)
                             all_repr = model._user_repr(ar)
                             base_vec = all_repr.mean(dim=0, keepdim=True)
-                    elif self.cold_init_strategy == 'graph' and getattr(model, 'sem_bias', None) is not None:
+                    elif self.cold_init_strategy in ('graph', 'global_graph') and getattr(model, 'sem_bias', None) is not None:
                         # 先取"不含图"的基础表示
                         saved_mode = model.sem_inject_mode
                         model.sem_inject_mode = 'none'
@@ -1099,6 +1101,11 @@ class RQFedRec(CodeGraphMixin):
                         lam = float(model.lam_sem[gid])
                         rho = (steps / float(max(steps_list))) if self.cold_graph_decay else 0.0
                         base_vec = base_vec + (1.0 - rho) * lam * eg
+                        if self.cold_init_strategy == 'global_graph':
+                            with torch.no_grad():
+                                ar2 = torch.arange(model.num_users_local, device=self.device)
+                                gmean = model._user_repr(ar2).mean(dim=0, keepdim=True)
+                            base_vec = base_vec + self.cold_graph_lambda * gmean
                     emb = model.adapt_user(
                         uid, torch.tensor(support, dtype=torch.long, device=self.device),
                         steps=steps, lr=self.cold_lr, temperature=self.meta_temperature,
