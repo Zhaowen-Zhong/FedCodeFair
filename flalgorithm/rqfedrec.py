@@ -232,6 +232,8 @@ class RQFedRec(CodeGraphMixin):
         self.client_cluster = None
         # 想法 J：码桶虚拟交互（跨客户端、带 DP 噪声）
         self.use_virtual_items = config.getboolean('train', 'use_virtual_items', fallback=False)
+        # 用户码本训练方式：local=各客户端本地 k-means / stats=联邦 k-means（服务器聚合中心）
+        self.user_cb_mode = config.get('train', 'user_cb_mode', fallback='local')
         self.virtual_topm = config.getint('train', 'virtual_topm', fallback=5)
         self.virtual_weight = config.getfloat('train', 'virtual_weight', fallback=0.1)
         self.virtual_sigma = config.getfloat('train', 'virtual_sigma', fallback=1.0)
@@ -742,7 +744,7 @@ class RQFedRec(CodeGraphMixin):
                         self.teacher_optimizer[i].step()
 
                 # 2. 用户码本 VQ（联邦 k-means 的本地一步）——只在要同步码本的轮次做
-                if self._should_sync_codebook():
+                if self._should_sync_codebook() and getattr(self, 'user_cb_mode', 'local') == 'local':
                     self.vq_optimizer[i].zero_grad()
                     vq_loss, _ = model.user_quant_loss()
                     vq_loss.backward()
@@ -809,7 +811,7 @@ class RQFedRec(CodeGraphMixin):
         """客户端上传：用户码序列（H_u 前缀）+ 本地码本 + 加密物品 token + LDP 元梯度。"""
         self.client_user_codes = []
         self.pending_tokens = []
-        upload = {'user_cb': [], 'item_cb': [], 'meta': [], 'n_users': [], 'tokens': [], 'bucket_cnt': []}
+        upload = {'user_cb': [], 'item_cb': [], 'meta': [], 'n_users': [], 'tokens': [], 'bucket_cnt': [], 'user_stats': []}
 
         bits_codes = bits_cb = bits_meta = bits_token = 0
         sync_cb = self._should_sync_codebook()
@@ -840,7 +842,11 @@ class RQFedRec(CodeGraphMixin):
                         d[tok] = d.get(tok, 0) + 1
                 upload['bucket_cnt'].append(bk)
 
-            upload['user_cb'].append([c.weight.detach().clone() for c in model.user_codebook] if sync_cb else None)
+            if getattr(self, 'user_cb_mode', 'local') == 'stats':
+                upload['user_cb'].append(None)
+                upload['user_stats'].append(self._user_cb_stats(i))
+            else:
+                upload['user_cb'].append([c.weight.detach().clone() for c in model.user_codebook] if sync_cb else None)
             # 物品码本每轮都传：它是模型本体，download 时要用它重建物品 embedding
             upload['item_cb'].append([c.weight.detach().clone() for c in model.item_codebook])
             upload['n_users'].append(model.num_users_local)
@@ -996,6 +1002,42 @@ class RQFedRec(CodeGraphMixin):
             if keep:
                 out[b] = keep
         return out
+
+    def _user_cb_stats(self, i):
+        """联邦 k-means 的客户端一步：对全局中心做分配，返回每级各中心的向量和与计数。"""
+        m = self.client_model[i]
+        with torch.no_grad():
+            R = m._user_repr(torch.arange(m.num_users_local, device=self.device)).detach()
+        sums, cnts = [], []
+        for cb in m.user_codebook:
+            W = cb.weight.detach()
+            idx = torch.cdist(R, W).argmin(dim=1)
+            S = torch.zeros_like(W)
+            C = torch.zeros(W.shape[0], device=W.device, dtype=W.dtype)
+            S.index_add_(0, idx, R)
+            C.index_add_(0, idx, torch.ones_like(idx, dtype=W.dtype))
+            sums.append(S)
+            cnts.append(C)
+            R = R - W[idx]
+        return sums, cnts
+
+    def _update_user_cb_from_stats(self, upload, accepted):
+        idx = [i for i in range(self.client_num) if accepted[i]] or list(range(self.client_num))
+        if not upload.get('user_stats') or upload['user_stats'][0] is None:
+            return
+        for h, cb in enumerate(self.server_model.user_codebook):
+            W = cb.weight.data
+            S = torch.zeros_like(W)
+            C = torch.zeros(W.shape[0], device=W.device, dtype=W.dtype)
+            for i in idx:
+                st = upload['user_stats'][i]
+                if st is None:
+                    continue
+                S += st[0][h]
+                C += st[1][h]
+            mask = C > 0
+            if bool(mask.any()):
+                W[mask] = S[mask] / C[mask].unsqueeze(1)
 
     def aggregate_codebooks(self, upload, accepted):
         """R1：簇对齐 + 加权聚合（Trimmed-Mean）+ 广播。
@@ -1286,6 +1328,8 @@ class RQFedRec(CodeGraphMixin):
                 self.aggregate_codebooks(upload, accepted)
             if self.use_client_cluster:
                 self.cluster_item_cb = self._aggregate_cluster_item_cb(upload, accepted)
+            if getattr(self, 'user_cb_mode', 'local') == 'stats':
+                self._update_user_cb_from_stats(upload, accepted)
             if self.use_virtual_items:
                 self.bucket_top = self._aggregate_bucket_items(upload, accepted)
             self.aggregate_meta(upload, accepted)
