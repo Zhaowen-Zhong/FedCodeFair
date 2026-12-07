@@ -234,6 +234,10 @@ class RQFedRec(CodeGraphMixin):
         self.use_virtual_items = config.getboolean('train', 'use_virtual_items', fallback=False)
         # 用户码本训练方式：local=各客户端本地 k-means / stats=联邦 k-means（服务器聚合中心）
         self.user_cb_mode = config.get('train', 'user_cb_mode', fallback='local')
+        # 联邦 k-means 的执行频率 / 混合比例 / 起始轮次（用于寻找精度-检索的折中）
+        self.user_cb_interval = config.getint('train', 'user_cb_interval', fallback=1)
+        self.user_cb_blend = config.getfloat('train', 'user_cb_blend', fallback=1.0)
+        self.user_cb_stats_after = config.getint('train', 'user_cb_stats_after', fallback=0)
         self.virtual_topm = config.getint('train', 'virtual_topm', fallback=5)
         self.virtual_weight = config.getfloat('train', 'virtual_weight', fallback=0.1)
         self.virtual_sigma = config.getfloat('train', 'virtual_sigma', fallback=1.0)
@@ -1037,7 +1041,9 @@ class RQFedRec(CodeGraphMixin):
                 C += st[1][h]
             mask = C > 0
             if bool(mask.any()):
-                W[mask] = S[mask] / C[mask].unsqueeze(1)
+                target = S[mask] / C[mask].unsqueeze(1)
+                a = float(getattr(self, 'user_cb_blend', 1.0))
+                W[mask] = (1.0 - a) * W[mask] + a * target
 
     def aggregate_codebooks(self, upload, accepted):
         """R1：簇对齐 + 加权聚合（Trimmed-Mean）+ 广播。
@@ -1329,7 +1335,10 @@ class RQFedRec(CodeGraphMixin):
             if self.use_client_cluster:
                 self.cluster_item_cb = self._aggregate_cluster_item_cb(upload, accepted)
             if getattr(self, 'user_cb_mode', 'local') == 'stats':
-                self._update_user_cb_from_stats(upload, accepted)
+                _iv = max(1, int(getattr(self, 'user_cb_interval', 1)))
+                _after = int(getattr(self, 'user_cb_stats_after', 0))
+                if epoch_i >= _after and (epoch_i % _iv == 0):
+                    self._update_user_cb_from_stats(upload, accepted)
             if self.use_virtual_items:
                 self.bucket_top = self._aggregate_bucket_items(upload, accepted)
             self.aggregate_meta(upload, accepted)
