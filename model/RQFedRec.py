@@ -281,6 +281,13 @@ class RQFedRec(BasicModel):
         self.alpha, self.beta, self.gamma = a, b, c
         self.lam_beh, self.lam_sem = lb, ls
         self.user_entropy = ent_v
+        # 条件注入：只对"表示越不确定"（熵越高）的用户注入邻居
+        if getattr(self, 'graph_gate_mode', 'none') == 'ent':
+            med = torch.median(ent_v)
+            keep = (ent_v >= med).float()
+            ratio = float(getattr(self, 'graph_gate_ratio', 0.0))
+            gate = ratio + (1.0 - ratio) * keep
+            self.lam_sem = self.lam_sem * gate
         self.user_code1 = c1
         self.invalidate_layers()
 

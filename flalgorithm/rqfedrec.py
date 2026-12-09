@@ -234,6 +234,9 @@ class RQFedRec(CodeGraphMixin):
         self.use_virtual_items = config.getboolean('train', 'use_virtual_items', fallback=False)
         # 用户码本训练方式：local=各客户端本地 k-means / stats=联邦 k-means（服务器聚合中心）
         self.user_cb_mode = config.get('train', 'user_cb_mode', fallback='local')
+        # 条件注入：按熵门控邻居注入强度
+        self.graph_gate_mode = config.get('train', 'graph_gate_mode', fallback='none')
+        self.graph_gate_ratio = config.getfloat('train', 'graph_gate_ratio', fallback=0.0)
         # 联邦 k-means 的执行频率 / 混合比例 / 起始轮次（用于寻找精度-检索的折中）
         self.user_cb_interval = config.getint('train', 'user_cb_interval', fallback=1)
         self.user_cb_blend = config.getfloat('train', 'user_cb_blend', fallback=1.0)
@@ -655,6 +658,8 @@ class RQFedRec(CodeGraphMixin):
             self.client_model[i].load_state_dict(private_state, strict=False)
             # 基线机制：物品 embedding 由（更新后的）物品码本重建
             self.client_model[i].teacher_update()
+            self.client_model[i].graph_gate_mode = getattr(self, 'graph_gate_mode', 'none')
+            self.client_model[i].graph_gate_ratio = float(getattr(self, 'graph_gate_ratio', 0.0))
             self.client_model[i].set_neighbor_bias(self.neighbor_bias[i], median_degree=median_degree)
             if self.use_edge_rw:
                 self.client_model[i].set_edge_reweight(self.edge_alpha, self.edge_beta)
