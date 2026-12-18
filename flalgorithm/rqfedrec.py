@@ -292,7 +292,8 @@ class RQFedRec(CodeGraphMixin):
             f"KL={self.use_kl}, CodebookAgg={self.use_codebook_agg}, EntropyW={self.use_entropy_weight}")
 
         # 共享的用户码本初始化（保证所有客户端同一套码号语义）
-        torch.manual_seed(42)
+        self.seed = config.getint("exp", "random_seed", fallback=42)
+        torch.manual_seed(self.seed)
         init_user_cb = [torch.randn(self.user_cluster_num, self.latent_dim) * 0.1
                         for _ in range(self.user_sid_length)]
 
@@ -352,7 +353,7 @@ class RQFedRec(CodeGraphMixin):
         self.pending_tokens = []        # 增量上传的新物品 token
 
         # 码级隐私：每个用户自己决定上传几级（H_u）
-        random.seed(42)
+        random.seed(self.seed)
         self.user_H_u = []
         for d in self.dataset_list:
             hu = []
