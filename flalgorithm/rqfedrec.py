@@ -553,13 +553,17 @@ class RQFedRec(CodeGraphMixin):
         """
         self.logger.info(f"语义邻居聚合方式: {self.sem_agg_mode}")
         client_embs, gid_emb, gid_codes = [], {}, {}
+        # 2026-12-18 fix: use_code_complete 开启时，语义邻居用的是补全后的码；
+        # 这里构建邻居 bias / 行为均值也必须用同一份补全码（原先仍用 client_user_codes 的原始码）。
+        src_codes = self._codes_for_graph()
         for i in range(self.client_num):
             embs = {}
             for uid, codes in self.client_user_codes[i].items():
+                gid = self.user_offset[i] + uid
+                codes = src_codes.get(gid, codes)
                 c = torch.tensor(codes, dtype=torch.long, device=self.device).unsqueeze(0)
                 e = self.server_model.code_embedding(c).squeeze(0).detach()
                 embs[uid] = e
-                gid = self.user_offset[i] + uid
                 gid_emb[gid] = e
                 gid_codes[gid] = np.asarray(codes, dtype=np.int64)
             client_embs.append(embs)

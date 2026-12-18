@@ -154,11 +154,16 @@ class CodeGraphMixin(object):
             'isolated_ratio': isolated / total,
             'num_buckets': len(buckets),
             'largest_bucket': max((len(v) for v in buckets.values()), default=0),
+            # 2026-12-18 fix: 原 largest_bucket 把 lv=1/2/3 的桶混在一起取 max（永远是第 1 级大桶）；
+            # 现在按层级分别统计（日志里也用 by_level）。
+            'largest_bucket_by_level': {
+                lv_: max((len(v) for (k_lv, _k), v in buckets.items() if k_lv == lv_), default=0)
+                for lv_ in range(1, self.user_sid_length + 1)},
         }
         self.logger.info(
             f"Code co-occurrence graph: avg 1-hop {n1 / total:.2f}, avg 2-hop {n2 / total:.2f}, "
             f"isolated {isolated / total:.1%}, buckets {len(buckets)} "
-            f"(largest {self.graph_stats['largest_bucket']})")
+            f"(largest {self.graph_stats['largest_bucket']}, by_level {self.graph_stats['largest_bucket_by_level']})")
 
     def _codes_for_graph(self):
         """返回用于建图的用户码；若启用想法 D，则对稀疏用户做跨级补全。
