@@ -9,6 +9,8 @@
 """
 
 import hashlib
+import math
+import random
 
 import torch
 
@@ -56,3 +58,63 @@ def count_bits(int_values, codebook_size):
 
     bits_per_code = math.ceil(math.log2(max(codebook_size, 2)))
     return int(len(int_values) * bits_per_code)
+
+
+# ---------------------------------------------------------------------------
+# 公钥加密盲匹配（文档「加密物品 ID 上传 / 服务器只能盲匹配」）
+# 说明：为支持"服务器只能比较密文是否相等、不能解密"的盲匹配，使用确定性
+# textbook RSA（无随机填充）。它满足"客户端用公钥加密、服务器只有公钥"的
+# 文档语义；但物品空间小（1682/3706），知道公钥的一方仍可枚举 → 只能防
+# 诚实但好奇的传输层，不能防枚举攻击。论文中不要写成强隐私保证。
+# ---------------------------------------------------------------------------
+
+def _is_probable_prime(n, k=12):
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n % p == 0:
+            return n == p
+    d, s = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    for _ in range(k):
+        a = random.randrange(2, n - 1)
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _gen_prime(bits, rng):
+    while True:
+        n = rng.randrange(1 << (bits - 1), 1 << bits) | 1
+        if _is_probable_prime(n):
+            return n
+
+
+def rsa_generate_keypair(bits=512, seed=0):
+    """生成 (e, n, d)；确定性（seed）便于复现。"""
+    rng = random.Random(int(seed))
+    e = 65537
+    while True:
+        p = _gen_prime(bits, rng)
+        q = _gen_prime(bits, rng)
+        if p == q:
+            continue
+        phi = (p - 1) * (q - 1)
+        if math.gcd(e, phi) != 1:
+            continue
+        n = p * q
+        return e, n, pow(e, -1, phi)
+
+
+def rsa_encrypt_ids(ids, e, n):
+    """确定性 RSA 公钥加密（返回 hex token；同 ID → 同密文，可盲匹配）。"""
+    return [format(pow(int(i) + 2, e, n), "x") for i in ids]

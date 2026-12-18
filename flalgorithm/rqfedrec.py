@@ -284,6 +284,16 @@ class RQFedRec(CodeGraphMixin):
         self.hard_neg_ratio = config.getfloat("train", "hard_neg_ratio", fallback=0.5)
         self.hard_neg_topk = config.getint("train", "hard_neg_topk", fallback=10)
         self.cold_lr = config.getfloat("train", "cold_lr", fallback=0.5)
+        # 2026-12-18 文档补齐项：
+        # item_token_mode: hash(旧, 硬编码 key 的 blake2b) | rsa(公钥加密盲匹配)
+        self.item_token_mode = str(config.get("train", "item_token_mode", fallback="hash")).strip().lower()
+        # CL 正样本口径: group(旧: 同一级码) | sem(文档: 码共现图语义邻居 = 共享 2 级前缀)
+        self.cl_pos_mode = str(config.get("train", "cl_pos_mode", fallback="group")).strip().lower()
+        # 系统异质性：内循环步数 uniform(旧, 固定 meta_steps) | hetero(按客户端 1..meta_steps 分层)
+        self.meta_steps_mode = str(config.get("train", "meta_steps_mode", fallback="uniform")).strip().lower()
+        # 投毒攻击（安全防御/鲁棒性评测）: poison_ratio=0 关闭
+        self.poison_ratio = config.getfloat("train", "poison_ratio", fallback=0.0)
+        self.poison_mode = str(config.get("train", "poison_mode", fallback="code_random")).strip().lower()
 
 
         self.logger.info(
@@ -297,6 +307,21 @@ class RQFedRec(CodeGraphMixin):
         torch.manual_seed(self.seed)
         init_user_cb = [torch.randn(self.user_cluster_num, self.latent_dim) * 0.1
                         for _ in range(self.user_sid_length)]
+        # 投毒客户端集合（确定性；0 比例 = 空集）
+        _n_poison = int(round(self.poison_ratio * self.client_num))
+        if _n_poison > 0:
+            _rp = np.random.default_rng(self.seed + 999)
+            self.poisoned_clients = set(int(x) for x in _rp.choice(self.client_num, _n_poison, replace=False))
+        else:
+            self.poisoned_clients = set()
+        # 公钥加密盲匹配（item_token_mode=rsa）：客户端持有公钥 (e,n)，服务器只比较密文
+        self._rsa_pub = None
+        self.token_bits = 64
+        if self.item_token_mode == "rsa":
+            from utils.privacy import rsa_generate_keypair
+            self._rsa_pub = rsa_generate_keypair(bits=512, seed=self.seed)
+            self.token_bits = 1024
+        self.ldp_rounds = 0  # LDP 会计：元梯度上传的轮数（每客户端每轮一次释放）
 
         self.client_model = []
         self.teacher_optimizer = []
@@ -420,6 +445,14 @@ class RQFedRec(CodeGraphMixin):
         self.cold_start_eval = config.getboolean("train", "cold_start_eval", fallback=True)
 
     # ------------------------------------------------------------------ 编码 / 邻居
+    def _item_tokens_for(self, items):
+        """物品 ID → token：hash（旧）或 RSA 公钥密文（文档：公钥加密盲匹配）。"""
+        if getattr(self, "item_token_mode", "hash") == "rsa" and getattr(self, "_rsa_pub", None) is not None:
+            from utils.privacy import rsa_encrypt_ids
+            e, n, _ = self._rsa_pub
+            return rsa_encrypt_ids(items, e, n)
+        return encrypt_ids(items)
+
     def _user_entropy(self, i, local_uid):
         """用该用户交互过的物品码分布算熵（归一化到 [0,1]），作为码熵信号。"""
         items = np.nonzero(self.dataset_list[i].trainset[local_uid])[0]
@@ -769,7 +802,13 @@ class RQFedRec(CodeGraphMixin):
                                 if model.sem_bias is not None:
                                     # 语义相关视图：叠加服务器分发的匿名语义邻居嵌入作正样本
                                     view2 = view2 + model.sem_bias[model.global_ids(uniq)]
-                            pos_mask = (groups[uniq].unsqueeze(0) == groups[uniq].unsqueeze(1)).float()
+                            if getattr(self, "cl_pos_mode", "group") == "sem":
+                                # 文档：正样本 = 码共现图的语义邻居（共享 2 级前缀，1 跳）
+                                _lv = min(2, uc.shape[1])
+                                _key = uc[:, :_lv]
+                                pos_mask = (_key.unsqueeze(1) == _key.unsqueeze(0)).all(dim=-1).float()
+                            else:
+                                pos_mask = (groups[uniq].unsqueeze(0) == groups[uniq].unsqueeze(1)).float()
                             cl = model.contrastive_loss(view1, view2, pos_mask=pos_mask)
                             total_loss = total_loss + self.cl_weight * cl
 
@@ -825,6 +864,11 @@ class RQFedRec(CodeGraphMixin):
         ds = self.dataset_list[i]
         level_grads = [torch.zeros_like(c.weight) for c in model.user_codebook]
         n_user = 0
+        # 系统异质性：不同客户端计算预算不同 → 内循环步数 1..meta_steps
+        if getattr(self, "meta_steps_mode", "uniform") == "hetero":
+            steps_i = 1 + (i % max(int(self.meta_steps), 1))
+        else:
+            steps_i = self.meta_steps
 
         for uid in range(ds.user_num):
             pos = np.nonzero(ds.trainset[uid])[0]
@@ -841,7 +885,7 @@ class RQFedRec(CodeGraphMixin):
             q_y = torch.ones(len(query_items), device=self.device)
 
             out = model.meta_adapt(uid, support_items, s_y, query_items, q_y,
-                                   steps=self.meta_steps, lr=self.meta_lr,
+                                   steps=steps_i, lr=self.meta_lr,
                                    temperature=self.meta_temperature)
             grads = model.meta_grads(out)
             for h, g in enumerate(grads):
@@ -875,11 +919,17 @@ class RQFedRec(CodeGraphMixin):
                 hu = self.user_H_u[i][uid] if self.use_privacy else self.user_sid_length
                 per_user[uid] = codes[uid][:hu]
                 bits_codes += int(hu) * math.ceil(math.log2(max(self.user_cluster_num, 2)))
+            if i in getattr(self, "poisoned_clients", set()):
+                # 投毒客户端：上传随机码（攻击码共现图与 KL 检测）；不改本地模型
+                _rng_p = np.random.default_rng(self.seed * 100 + i + self.epoch_i)
+                for uid in per_user:
+                    _L = len(per_user[uid])
+                    per_user[uid] = _rng_p.integers(0, self.user_cluster_num, size=_L)
             self.client_user_codes.append(per_user)
 
             if self.use_virtual_items:
                 if getattr(self, '_item_tokens', None) is None:
-                    self._item_tokens = encrypt_ids(list(range(self.dataset_list[i].trainset.shape[1])))
+                    self._item_tokens = self._item_tokens_for(list(range(self.dataset_list[i].trainset.shape[1])))
                 bk = {}
                 ts_i = self.dataset_list[i].trainset
                 for uid in range(codes.shape[0]):
@@ -904,7 +954,7 @@ class RQFedRec(CodeGraphMixin):
 
             # 增量上传：只发本轮的"新物品" token（服务器只看到哈希，看不到物品 ID）
             items = set(np.nonzero(self.dataset_list[i].trainset.any(axis=0))[0].tolist())
-            tokens = set(encrypt_ids(sorted(items)))
+            tokens = set(self._item_tokens_for(sorted(items)))
             if self.client_tokens is None or len(self.client_tokens) <= i:
                 self.client_tokens.append(tokens)
                 new_tokens = tokens
@@ -912,7 +962,7 @@ class RQFedRec(CodeGraphMixin):
                 new_tokens = tokens - self.client_tokens[i]
                 self.client_tokens[i] |= tokens
             self.pending_tokens.append(new_tokens)
-            bits_token += len(new_tokens) * 64
+            bits_token += len(new_tokens) * int(getattr(self, "token_bits", 64))
 
             # 元梯度 + LDP（周期性上传）
             if upload_meta and self.meta_grads[i] is not None:
@@ -930,6 +980,8 @@ class RQFedRec(CodeGraphMixin):
             'codes': bits_codes, 'codebook': bits_cb, 'meta': bits_meta, 'tokens': bits_token,
             'total': bits_codes + bits_cb + bits_meta + bits_token,
         })
+        if upload_meta and self.use_privacy:
+            self.ldp_rounds += 1
         return upload
 
     # ------------------------------------------------------------------ 聚合
@@ -961,9 +1013,17 @@ class RQFedRec(CodeGraphMixin):
             accepted.append(kl <= self.kl_threshold)
 
         n_bad = sum(1 for a in accepted if not a)
-        self.anomaly_log.append({'kl': kls, 'rejected': n_bad})
+        _pz = getattr(self, "poisoned_clients", set())
+        self.anomaly_log.append({
+            'kl': kls, 'rejected': n_bad,
+            'poison_total': len(_pz),
+            'rejected_poison': sum(1 for i in range(self.client_num) if i in _pz and not accepted[i]),
+            'rejected_clean': sum(1 for i in range(self.client_num) if i not in _pz and not accepted[i]),
+        })
         self.logger.info(f"KL anomaly detection: rejected {n_bad}/{self.client_num}, "
-                         f"max KL {max(kls):.4f}, mean {np.mean(kls):.4f}")
+                         f"max KL {max(kls):.4f}, mean {np.mean(kls):.4f}"
+                         + (f", poison rejected {sum(1 for i in range(self.client_num) if i in _pz and not accepted[i])}/{len(_pz)}"
+                            if _pz else ""))
         return accepted, kls
 
     @staticmethod
@@ -975,6 +1035,18 @@ class RQFedRec(CodeGraphMixin):
         """
         import torch
         d = torch.cdist(centers, ref)                       # [K, K]
+        # 2026-12-18：原实现是贪心最近邻（名不副实）。优先用 scipy 的真 Hungarian；
+        # scipy 不可用时回退贪心（保持旧行为）。
+        try:
+            from scipy.optimize import linear_sum_assignment
+            dd = d.detach().cpu().numpy()
+            rows, cols = linear_sum_assignment(dd)
+            order = [0] * d.shape[0]
+            for r_, c_ in zip(rows, cols):
+                order[int(r_)] = int(c_)
+            return torch.tensor(order, device=centers.device, dtype=torch.long)
+        except Exception:
+            pass
         # 贪心最近邻匹配：对每个参考中心，挑最近的未用客户端中心
         order = []
         used = torch.zeros(d.shape[1], dtype=torch.bool, device=d.device)
@@ -1454,3 +1526,12 @@ class RQFedRec(CodeGraphMixin):
             self.logger.info(f"平均每轮通信量: {np.mean([c['total'] for c in self.comm_log]) / 1e6:.3f} Mbit")
         if self.anomaly_log:
             self.logger.info(f"异常检测: 平均每轮剔除 {np.mean([a['rejected'] for a in self.anomaly_log]):.2f} 个客户端")
+            _pzt = sum(a.get('poison_total', 0) for a in self.anomaly_log)
+            if _pzt > 0:
+                self.logger.info(
+                    f"[poison] 总投毒 {_pzt} 客户端·轮；被 KL 拒 {sum(a.get('rejected_poison', 0) for a in self.anomaly_log)}；"
+                    f"误拒正常 {sum(a.get('rejected_clean', 0) for a in self.anomaly_log)}")
+        if getattr(self, "use_privacy", False) and getattr(self, "ldp_rounds", 0) > 0:
+            self.logger.info(
+                f"[privacy] LDP 基础组合（逐客户端）: {self.ldp_rounds} 次 × ε={self.ldp_epsilon} → "
+                f"ε_total={self.ldp_rounds * self.ldp_epsilon:.1f}（δ=1e-5，未做子采样/高级会计）")
