@@ -1,14 +1,14 @@
 """码共现图（code co-occurrence graph）相关实现。
 
-本模块是论文的核心创新部分，独立于联邦训练主流程，便于单独阅读与复用：
+本模块是核心创新部分，独立于联邦训练主流程，便于单独阅读与复用：
 
-  * ``_codes_for_graph``            构造用于建图的用户码；可做"跨级补全"（稀疏用户的高阶码
+  * _codes_for_graph           构造用于建图的用户码；可做"跨级补全"（稀疏用户的高阶码
                                     用同群条件众数替换），对应论文中的码补全机制。
-  * ``build_code_cooccurrence_graph``  共享前缀分桶 + 逐级回退 + 粗一级二级跳，
+  * build_code_cooccurrence_graph  共享前缀分桶 + 逐级回退 + 粗一级二级跳，
                                     对应论文的"码共现图"结构。
-  * ``_build_graph_by_center``      用码本中心的余弦相似度召回邻居（另一种召回方式）。
+  * _build_graph_by_center      用码本中心的余弦相似度召回邻居（另一种召回方式）。
 
-三者都只使用"码"与"码本"，服务器不接触任何用户嵌入。
+三者都只使用"码"与"码本"，服务器不接触任何用户 embedding。
 """
 
 import numpy as np
@@ -185,7 +185,7 @@ class CodeGraphMixin(object):
         med = float(np.median(list(deg.values())))
 
         H = max(len(c) for c in raw.values())
-        # 统计 P(q_h | q_1) 的条件众数
+       
         mode = {}
         for h in range(2, H + 1):
             table = {}
