@@ -292,7 +292,9 @@ class RQFedRec(CodeGraphMixin):
             f"KL={self.use_kl}, CodebookAgg={self.use_codebook_agg}, EntropyW={self.use_entropy_weight}")
 
         # 共享的用户码本初始化（保证所有客户端同一套码号语义）
-        torch.manual_seed(42)
+        # 种子接线修复（2026-12-16）：原硬编码 42 会覆盖 random_seed，使配置种子在码本初始化后失效
+        self.seed = config.getint("exp", "random_seed", fallback=42)
+        torch.manual_seed(self.seed)
         init_user_cb = [torch.randn(self.user_cluster_num, self.latent_dim) * 0.1
                         for _ in range(self.user_sid_length)]
 
@@ -351,20 +353,57 @@ class RQFedRec(CodeGraphMixin):
         self.meta_grads = [None] * self.client_num
         self.pending_tokens = []        # 增量上传的新物品 token
 
-        # 码级隐私：每个用户自己决定上传几级（H_u）
-        random.seed(42)
+        # 码级隐私 H_u：上传前几级码（1..H，每级 6 bit）
+        # 文档要求"高隐私用户传 1 级、低隐私用户传全部 H 级（用户可控）"。原实现是
+        # 固定随机 40%/30%/30%。现在支持四种策略（hu_mode，默认 random 以复现旧结果）：
+        #   random  : 40% 传 1 级、30% 传 2 级、30% 传 H 级（历史默认，可复现）
+        #   fixed   : 所有人传 hu_fixed 级（1..H）
+        #   profile : 隐私偏好代理——按交互数：<中位数→1 级，<2×中位数→2 级，否则 H 级
+        #   user    : 用户自选——读数据集目录下 user_privacy.json（{"<全局用户id>": 1..H}），
+        #             文件不存在时回退 random 并告警
+        hu_mode = str(config.get('train', 'hu_mode', fallback='random')).strip().lower()
+        hu_fixed = int(config.getint('train', 'hu_fixed', fallback=self.user_sid_length))
+        hu_fixed = int(min(max(hu_fixed, 1), self.user_sid_length))
+        user_pref = None
+        if hu_mode == 'user':
+            import json
+            _upath = os.path.join(config.get('dataset', 'path'), 'user_privacy.json')
+            try:
+                with open(_upath, 'r', encoding='utf-8') as _f:
+                    user_pref = json.load(_f)
+                self.logger.info(f"[H_u] user 模式：载入 {_upath}（{len(user_pref)} 个用户）")
+            except Exception as _e:
+                user_pref = None
+                self.logger.warning(f"[H_u] user 模式未找到 {_upath}（{_e}），回退 random")
         self.user_H_u = []
-        for d in self.dataset_list:
+        random.seed(self.seed)
+        _n_fallback = 0
+        for di, d in enumerate(self.dataset_list):
+            deg = np.asarray(d.trainset.sum(axis=1)).reshape(-1)
+            med = float(np.median(deg)) if len(deg) else 1.0
             hu = []
-            for _ in range(d.user_num):
-                r = random.random()
-                if r < 0.4:
-                    hu.append(1)
-                elif r < 0.7:
-                    hu.append(min(2, self.user_sid_length))
-                else:
-                    hu.append(self.user_sid_length)
+            for uid in range(d.user_num):
+                h = None
+                if hu_mode == 'fixed':
+                    h = hu_fixed
+                elif hu_mode == 'profile':
+                    h = 1 if deg[uid] < med else (2 if deg[uid] < 2 * med else self.user_sid_length)
+                elif hu_mode == 'user' and user_pref is not None:
+                    gid = int(self.user_offset[di]) + int(uid)
+                    h = user_pref.get(str(gid), user_pref.get(str(uid), None))
+                if h is None:
+                    r = random.random()
+                    if r < 0.4:
+                        h = 1
+                    elif r < 0.7:
+                        h = min(2, self.user_sid_length)
+                    else:
+                        h = self.user_sid_length
+                    _n_fallback += 0 if hu_mode != 'user' else 1
+                hu.append(int(min(max(int(h), 1), self.user_sid_length)))
             self.user_H_u.append(hu)
+        if hu_mode != 'random':
+            self.logger.info(f"[H_u] mode={hu_mode}, fixed={hu_fixed}, fallback_to_random={_n_fallback}")
 
         # 通信统计
         self.comm_log = []
@@ -1208,8 +1247,21 @@ class RQFedRec(CodeGraphMixin):
             'precision@k': metrics[0], 'recall@k': metrics[1], 'f1@k': metrics[2],
             'mrr@k': metrics[3], 'ndcg@k': metrics[4],
         }
-        # R25：多样性代理（top-k 去重率）+ 码熵可解释性信号
-        out['diversity@k'] = float(np.mean(
+        # 多样性/可解释性代理（2026-12-18 修正）：
+        # 旧 diversity@k = top-k 去重率，恒为 1.0（排序不会重复），无效；
+        # 改为 top-k 推荐物品的一级 SID 分布熵（归一化 0~1，越大多样）；另保留 unique_rate。
+        _sid_np = self.sids.detach().cpu().numpy() if hasattr(self.sids, 'detach') else np.asarray(self.sids)
+        _ent_list = []
+        for p in predictions:
+            if len(p) == 0:
+                _ent_list.append(0.0)
+                continue
+            _s0 = _sid_np[np.asarray(p[:self.recall_k], dtype=np.int64), 0].astype(np.int64)
+            _cnt = np.bincount(_s0, minlength=self.cluster_num).astype(np.float64)
+            _pr = _cnt[_cnt > 0] / _cnt.sum()
+            _ent_list.append(float(-(_pr * np.log(_pr)).sum() / max(np.log(max(self.cluster_num, 2)), 1e-9)))
+        out['diversity@k'] = float(np.mean(_ent_list))
+        out['unique_rate@k'] = float(np.mean(
             [len(set(p[:self.recall_k].tolist())) / max(self.recall_k, 1) for p in predictions]))
         # 按交互数分桶（稀疏 -> 活跃），用来判断语义邻居到底帮了谁
         if len(degrees) > 8:

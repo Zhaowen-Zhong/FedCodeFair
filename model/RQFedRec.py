@@ -645,16 +645,20 @@ class RQFedRec(BasicModel):
         from utils.fairness import group_js_loss
         return group_js_loss(codes, groups, num_codes or self.user_cluster_num)
 
-    def fairness_representation_soft(self, users, groups, temperature=1.0):
+    def fairness_representation_soft(self, users, groups, temperature=1.0, skip_level0=True):
         """表示层公平（软分配版，可导，用于训练）。
 
         离散码不可导，这里用 softmax(-距离/τ) 作为码分配的松弛概率：
         对每个码级 h，统计各群体在该级上的软分布，最小化组间 JS、最大化组内熵。
         这样"防止某个群体在码空间坍缩"的约束才能真正进到梯度里。
+
+        2026-12-18 修复：groups 按第 0 级码定义（同 group_js_loss），因此第 0 级上
+        组内分布天然塌到组自己的码上，JS 没有意义。hard/评测版 `group_js_loss`
+        用的是 range(1, H)，这里原先写成 range(H)，两版不一致。现对齐为从 h=1 起。
         """
         u = self._user_repr(users)                         # [B, d]，与推荐 / 量化用的表示一致
         js_terms, ent_terms = [], []
-        for h in range(self.user_sid_length):
+        for h in range(1 if skip_level0 else 0, self.user_sid_length):
             centers = self.user_codebook[h].weight        # [K, d]
             dist = torch.cdist(u, centers)                # [B, K]
             p = torch.softmax(-dist / temperature, dim=1)
