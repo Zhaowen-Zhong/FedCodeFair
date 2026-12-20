@@ -29,3 +29,22 @@
 - 这些数字是**旧代码线**（`fedcodefair`）的结果：ML-100K main/MF 是 12-01 旧代码（`meta_lr=0.01`）；nograph/prefix/center 是 12-02 代码（`meta_lr=0.001`）；LOO/2×2 与 ML-1M clean 是 12-18 代码（`meta_lr=0.001`）——读 `实验数据整理1.xlsx` 精度表第 3 行与第 35–38 行“读表结论”；
 - 表里“—”是当时未计算/未记录（如基线 R@20、ML-100K 基线早停），不是脚本漏跑；
 - `datasets/` 与 `log/FedCodeFair/<run>/` 的 checkpoint 没有进仓库（数据大）；脚本默认它们按服务器路径存在。
+
+## 2026-12-20 · 回应芮老师两个疑点的开关（fedcodefair 分支）
+
+**#1 码号对齐 remap（bugfix，默认开启）**
+- `code_align_remap = True`（默认）：`_align_uploaded_user_codes()` 在 `aggregate_codebooks()` 之前用同一份 `_hungarian_match(local, ref)` 得到 `order`（local k → ref j），把 `client_user_codes` 按 `order[old_code]` 重映射到 ref 编号；`aggregate_codebooks` 复用同一 order，`bucket_cnt` 的一级码号、以及 meta 梯度（按本地码号索引）也一起按 order 换到 ref 编号。**之后**才做 KL 检测、客户端聚类、建图、`compute_neighbor_bias`、`build_proto_bank`。
+- `code_align_remap = False`：复现旧结果（旧行为）。
+- 日志：`[code-align] epoch ... non-identity client-levels a/b (per level [...]), users remapped c/d`；收尾有 `[code-align summary]`。
+- 单测：`python tests/test_code_align.py`（不依赖 torch；两码互换 / 局部级置换 / 恒等）。
+
+**#2 图信号回流诊断**
+- `code_gen_no_inject = True`：`quantize_users()` 与 `user_quant_loss()` 用 `_code_user_repr()`（临时屏蔽 sem/beh bias，只用 base 表示）→ “算码不带注入”的一臂，断开 图→码→图 回流。
+- 每轮日志：`[code-churn] epoch ... k/n users (x%) changed codes; by level [...]`（对齐后相邻两轮用户码变化比例，量化回流大小）。
+- 三臂对照（同模型、同 `nbr_scale`、同 `sem_inject_mode=bias`、`sem_inject_pos=out`，只换邻居来源）：
+  1. 无图：`use_graph=False`
+  2. 码图：默认 `graph_retrieval=prefix`
+  3. 训练集 Jaccard kNN 图：`graph_retrieval=jaccard`（**仅离线诊断，不写进论文方法**；同一 `max_neighbors`、1/2-hop 权重 1.0/0.5、同 `gid_emb` 重建与 λ 公式；Jaccard>0 的 top-k 为 first，接下来的 top-k 为 second）
+  4. 回流臂：`graph_retrieval=prefix` + `code_gen_no_inject=True`（对照主码图）
+- 判定：Jaccard 涨而码图不涨 → 优先修码号/召回；两者都不涨 → 优先查注入方式。
+- 注意：`code_align_remap=True` 是修复后的行为，**与 294bf0e 及之前的旧结果不再逐位一致**；要复现旧结果设 `code_align_remap=False`。

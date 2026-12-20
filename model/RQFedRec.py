@@ -68,6 +68,9 @@ class RQFedRec(BasicModel):
         self.lam_beh = None       # (G,) 行为虚拟节点注入强度
         self.lam_sem = None       # (G,) 语义虚拟节点注入强度
         self.user_entropy = None  # (G,) 码分布熵，归一化到 [0,1]
+        # 2026-12-20（芮老师反馈 #2）：True 时“算码”用不含邻居注入的 base 表示，
+        # 用来断开“图→码→图”回流（诊断用，由 flalgorithm 按 code_gen_no_inject 设置）。
+        self.code_gen_no_inject = False
 
         # 本地图（LightGCN++ 主干）：A 为对称归一化邻接，[n_local, N]
         self.hist = None
@@ -438,6 +441,23 @@ class RQFedRec(BasicModel):
         teacher_items_emb = self.embedding_item(items.to(self.device))
         return self.f(torch.matmul(users_emb, teacher_items_emb.t()))
 
+    def _code_user_repr(self, users):
+        """算码用的用户表示。
+
+        默认与推荐表示完全一致（_user_repr）。当 ``code_gen_no_inject=True`` 时，临时
+        屏蔽 sem_bias / beh_bias（等价于 sem_inject_mode='none' 对所有注入位置生效），
+        让“用户码 / VQ 目标”不受到上一轮邻居注入的影响（回流诊断臂）。
+        """
+        if not getattr(self, 'code_gen_no_inject', False):
+            return self._user_repr(users)
+        saved_sem, saved_beh = self.sem_bias, self.beh_bias
+        self.sem_bias = None
+        self.beh_bias = None
+        try:
+            return self._user_repr(users)
+        finally:
+            self.sem_bias, self.beh_bias = saved_sem, saved_beh
+
     # ------------------------------------------------------------------ 用户侧 RQ-VQ
     @torch.no_grad()
     def quantize_users(self, users=None):
@@ -451,7 +471,7 @@ class RQFedRec(BasicModel):
             users = torch.arange(self.num_users_local, device=self.device)
         gids = self.global_ids(users).to(self.device)
         # 量化对象是"层组合后的用户表示"，与推荐时用的是同一个表示，语义才对得上
-        residual = self._user_repr(users).detach()
+        residual = self._code_user_repr(users).detach()
         codes = []
         for h in range(self.user_sid_length):
             centers = self.user_codebook[h].weight.detach()
@@ -481,7 +501,7 @@ class RQFedRec(BasicModel):
         if users is None:
             users = torch.arange(self.num_users_local, device=self.device)
         # 量化目标必须和码分配用的是同一个表示（层组合 + 虚拟节点），否则码本对不上码
-        residual = self._user_repr(users)
+        residual = self._code_user_repr(users)
         loss = torch.zeros((), device=self.device)
         assign_counts = []
         for h in range(self.user_sid_length):

@@ -36,6 +36,7 @@ from utils.utils import *
 from utils.privacy import encrypt_ids, ldp_noise
 from utils.fairness import output_fair_weights
 from flalgorithm.code_graph import CodeGraphMixin
+from flalgorithm.code_align import remap_user_codes, order_is_identity
 
 
 class RQFedRec(CodeGraphMixin):
@@ -262,6 +263,11 @@ class RQFedRec(CodeGraphMixin):
         self.kl_threshold = config.getfloat("train", "kl_threshold", fallback=0.5)
         self.codebook_match = config.getboolean("train", "codebook_match", fallback=True)
         self.use_item_codebook_agg = config.getboolean("train", "use_item_codebook_agg", fallback=True)
+        # 2026-12-20（芮老师反馈 #1）：对齐后是否把上传的本地码号 remap 到 ref 编号。
+        # True = 修复后的行为（默认）；False = 复现旧结果（旧 bug 行为）。
+        self.code_align_remap = config.getboolean("train", "code_align_remap", fallback=True)
+        # 2026-12-20（芮老师反馈 #2）：算码时是否去掉邻居注入（断开“图→码→图”回流，诊断用）。
+        self.code_gen_no_inject = config.getboolean("train", "code_gen_no_inject", fallback=False)
 
         # 公平性权重
         self.fair_out_strength = config.getfloat("train", "fair_out_strength", fallback=1.0)
@@ -290,6 +296,9 @@ class RQFedRec(CodeGraphMixin):
             f"消融开关: Meta={self.use_meta}, Graph={self.use_graph}, Beh={self.use_behavior}, "
             f"Privacy={self.use_privacy}, Trim={self.use_trim}, CL={self.use_cl}, Fair={self.use_fair}, "
             f"KL={self.use_kl}, CodebookAgg={self.use_codebook_agg}, EntropyW={self.use_entropy_weight}")
+        self.logger.info(
+            f"老师反馈修复: code_align_remap={self.code_align_remap}, "
+            f"code_gen_no_inject={self.code_gen_no_inject}, graph_retrieval={self.graph_retrieval}")
 
         # 共享的用户码本初始化（保证所有客户端同一套码号语义）
         self.seed = config.getint("exp", "random_seed", fallback=42)
@@ -309,6 +318,7 @@ class RQFedRec(CodeGraphMixin):
             model.init_codebook(self.sids, self.cluster_num,
                                 self.user_cluster_num, self.user_sid_length, init_user_cb)
             model = model.to(self.device)
+            model.code_gen_no_inject = self.code_gen_no_inject
             if self.gcn_layers > 0:
                 # LightGCN++ 主干的本地图；gcn_layers=0 时退化为 MF（消融 w/o GCN）
                 model.set_local_graph(self.dataset_list[i].trainset)
@@ -371,6 +381,11 @@ class RQFedRec(CodeGraphMixin):
         self.comm_log = []
         self.anomaly_log = []
         self.requant_log = []
+        # 2026-12-20（芮老师反馈）：对齐置换频率 / 码 churn / 回流诊断日志
+        self.align_log = []
+        self.code_churn_log = []
+        self._code_align_orders = {}
+        self._prev_aligned_codes = None
 
     def build_global_config(self, config):
         self.epoch = config.getint("train", "epoch")
@@ -1055,6 +1070,133 @@ class RQFedRec(CodeGraphMixin):
                 a = float(getattr(self, 'user_cb_blend', 1.0))
                 W[mask] = (1.0 - a) * W[mask] + a * target
 
+    # ------------------------------------------------ 2026-12-20 芮老师反馈 #1：码号 remap
+    def _align_uploaded_user_codes(self, upload):
+        """对齐码本中心后，把 client_upload 产出的本地码号映射到 ref 编号。
+
+        原 bug：aggregate_codebooks() 的 _hungarian_match 只把客户端中心重排后平均，
+        但 client_user_codes 仍是本地编号 → 建图 / 邻居重建 / KL / 聚类拿旧码号查新码本。
+        现在在 aggregate 之前统一算一次 order（local k -> ref j），先把
+        client_user_codes 与 virtual bucket_cnt 的码号重映射，再让 aggregate_codebooks
+        复用同一 order。顺带记录“非恒等置换的频率”供老师反馈的实验统计。
+        """
+        self._code_align_orders = {}
+        self._last_align_stats = None
+        if not (self.use_codebook_agg and getattr(self, 'codebook_match', True)):
+            return
+        ucbs = upload.get('user_cb') if isinstance(upload, dict) else None
+        if not ucbs or ucbs[0] is None:
+            return  # 本轮不同步用户码本（或 stats 模式，没有上传本地码本）
+        H = self.user_sid_length
+        orders = {}
+        per_level = []
+        n_nonid = n_total = 0
+        for h in range(H):
+            ref = self.server_model.user_codebook[h].weight.detach()
+            nid = 0
+            for i in range(self.client_num):
+                local = ucbs[i][h].to(self.device)
+                order = self._hungarian_match(local, ref)   # local k -> ref j
+                orders[(i, h)] = order
+                if not order_is_identity(order.detach().cpu().numpy()):
+                    nid += 1
+                n_total += 1
+            per_level.append({'level': h, 'nonidentity_clients': int(nid),
+                              'clients': int(self.client_num)})
+            n_nonid += nid
+        self._code_align_orders = orders
+
+        users_total = users_changed = 0
+        changed_by_level = [0] * H
+        entries_by_level = [0] * H
+        if self.code_align_remap:
+            for i in range(self.client_num):
+                per = self.client_user_codes[i]
+                ords = [orders[(i, h)].detach().cpu().numpy() for h in range(H)]
+                new_per, st = remap_user_codes(per, ords)
+                self.client_user_codes[i] = new_per
+                users_total += st['users']
+                users_changed += st['users_changed']
+                for h in range(min(H, len(st['changed_by_level']))):
+                    changed_by_level[h] += st['changed_by_level'][h]
+                    entries_by_level[h] += st['entries_by_level'][h]
+            # 虚拟物品 bucket 计数用的是本地一级码号，也一起换到 ref 编号
+            if upload.get('bucket_cnt'):
+                for i, d in enumerate(upload['bucket_cnt']):
+                    if not d or (i, 0) not in orders:
+                        continue
+                    o0 = orders[(i, 0)].detach().cpu().numpy()
+                    nd = {}
+                    for b, tokmap in d.items():
+                        nb = int(o0[int(b)])
+                        tgt = nd.setdefault(nb, {})
+                        for tok, cnt in tokmap.items():
+                            tgt[tok] = tgt.get(tok, 0) + cnt
+                    upload['bucket_cnt'][i] = nd
+            # 同一码号置换也影响 meta 梯度：run_meta 的 grads 按客户端本地码号索引，
+            # 这里按 order 散回 ref 编号（g_ref[order[k]] = g_local[k]），否则聚合会加到错中心。
+            meta = upload.get('meta')
+            if meta:
+                for i in range(self.client_num):
+                    if not meta[i]:
+                        continue
+                    new_g = []
+                    for h in range(H):
+                        g = meta[i][h]
+                        if g is None:
+                            new_g.append(None)
+                            continue
+                        o = orders[(i, h)].to(g.device)
+                        g2 = torch.zeros_like(g)
+                        g2[o] = g
+                        new_g.append(g2)
+                    meta[i] = new_g
+
+        stats = {'epoch': int(self.epoch_i),
+                 'nonidentity_clients': int(n_nonid),
+                 'client_levels': int(n_total),
+                 'per_level': per_level,
+                 'users_total': int(users_total),
+                 'users_changed': int(users_changed),
+                 'changed_by_level': changed_by_level,
+                 'entries_by_level': entries_by_level,
+                 'remap_enabled': bool(self.code_align_remap)}
+        self._last_align_stats = stats
+        self.align_log.append(stats)
+        self.logger.info(
+            f"[code-align] epoch {self.epoch_i}: non-identity client-levels {n_nonid}/{n_total} "
+            f"(per level {[x['nonidentity_clients'] for x in per_level]}), "
+            f"users remapped {users_changed}/{users_total}, per-level changed {changed_by_level}")
+
+    def _log_code_churn(self):
+        """统计每轮码的 churn（用户码变化比例），用于量化“图信号回流”的大小。"""
+        cur = {}
+        for i in range(self.client_num):
+            off = self.user_offset[i]
+            for uid, c in self.client_user_codes[i].items():
+                cur[off + uid] = np.asarray(c, dtype=np.int64)
+        if self._prev_aligned_codes is not None:
+            common = [g for g in cur.keys() if g in self._prev_aligned_codes]
+            changed = 0
+            by_level = [0] * self.user_sid_length
+            for g in common:
+                a = self._prev_aligned_codes[g]
+                b = cur[g]
+                m = min(len(a), len(b))
+                if not np.array_equal(a[:m], b[:m]):
+                    changed += 1
+                    for h in range(m):
+                        if int(a[h]) != int(b[h]):
+                            by_level[h] += 1
+            n = len(common)
+            stat = {'epoch': int(self.epoch_i), 'users': n, 'changed': int(changed),
+                    'frac': (changed / n if n else 0.0), 'changed_by_level': by_level}
+            self.code_churn_log.append(stat)
+            self.logger.info(
+                f"[code-churn] epoch {self.epoch_i}: {changed}/{n} users "
+                f"({stat['frac']:.2%}) changed codes; by level {by_level}")
+        self._prev_aligned_codes = cur
+
     def aggregate_codebooks(self, upload, accepted):
         """R1：簇对齐 + 加权聚合（Trimmed-Mean）+ 广播。
 
@@ -1076,7 +1218,11 @@ class RQFedRec(CodeGraphMixin):
                 for i in idx:
                     local = upload['user_cb'][i][h].to(self.device)
                     if self.codebook_match:
-                        order = self._hungarian_match(local, ref)
+                        # 2026-12-20：优先复用 _align_uploaded_user_codes 预先算好的 order
+                        # （同一 ref）；没有时原地重算，兼容直接调用 aggregate_codebooks 的情况
+                        order = (getattr(self, '_code_align_orders', None) or {}).get((i, h))
+                        if order is None:
+                            order = self._hungarian_match(local, ref)
                         tmp = torch.zeros_like(local)
                         tmp[order] = local
                         local = tmp
@@ -1335,6 +1481,11 @@ class RQFedRec(CodeGraphMixin):
             upload = self.client_upload()
             self.logger.info(f"Finish upload in {(time.time() - start_time):.2f}s")
 
+            # 2026-12-20（芮老师反馈 #1/#2）：先算对齐 order 并把码号 remap 到 ref 编号；
+            # 再统计码 churn（衡量回流大小）。这两步都在 KL 检测 / 建图之前。
+            self._align_uploaded_user_codes(upload)
+            self._log_code_churn()
+
             accepted, kls = self.detect_anomalies()
 
             # 物品码本每轮都要聚合（模型本体）；用户码本只在 sync 轮聚合
@@ -1407,3 +1558,15 @@ class RQFedRec(CodeGraphMixin):
             self.logger.info(f"平均每轮通信量: {np.mean([c['total'] for c in self.comm_log]) / 1e6:.3f} Mbit")
         if self.anomaly_log:
             self.logger.info(f"异常检测: 平均每轮剔除 {np.mean([a['rejected'] for a in self.anomaly_log]):.2f} 个客户端")
+        if self.align_log:
+            tot_cl = sum(x['client_levels'] for x in self.align_log)
+            nid = sum(x['nonidentity_clients'] for x in self.align_log)
+            ut = sum(x['users_total'] for x in self.align_log)
+            uc = sum(x['users_changed'] for x in self.align_log)
+            self.logger.info(
+                f"[code-align summary] rounds={len(self.align_log)} "
+                f"non-identity client-levels {nid}/{tot_cl}, users remapped {uc}/{ut}")
+        if self.code_churn_log:
+            self.logger.info(
+                f"[code-churn summary] rounds={len(self.code_churn_log)} mean changed-user fraction "
+                f"{float(np.mean([x['frac'] for x in self.code_churn_log])):.4f}")

@@ -81,6 +81,80 @@ class CodeGraphMixin(object):
             f"Code graph (center-similarity): avg 1-hop {n1 / total:.2f}, "
             f"avg 2-hop {n2 / total:.2f}, isolated {isolated / total:.1%}")
 
+    def _build_graph_by_jaccard(self):
+        """2026-12-20（芮老师反馈 #2）：训练集 Jaccard kNN 近邻图 —— 仅作离线诊断。
+
+        不是隐私保护方法，也不进论文：它直接读各客户端 trainset 算 user-user Jaccard
+        ``|I_u ∩ I_v| / |I_u ∪ I_v|``，用来回答“图源/召回不行”还是“注入方式不行”。
+
+        除邻居来源外其它都对齐码图：1-hop = 相似度>0 的 top-k（k=max_neighbors），
+        2-hop = 接下来的 top-k；之后仍走同一个 compute_neighbor_bias（gid_emb 重建、
+        1.0/0.5 权重、同样的 λ_sem 注入公式）。
+        """
+        n_users = int(self.num_users_global)
+        rows, cols, item_dim = [], [], 0
+        for i in range(self.client_num):
+            ts = self.dataset_list[i].trainset
+            r, c = np.nonzero(ts > 0)
+            rows.append(r + int(self.user_offset[i]))
+            cols.append(c)
+            item_dim = max(item_dim, int(ts.shape[1]))
+        rows = np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64)
+        cols = np.concatenate(cols) if cols else np.zeros(0, dtype=np.int64)
+
+        try:
+            from scipy import sparse
+            X = sparse.csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)),
+                                  shape=(n_users, item_dim))
+            deg = np.asarray(X.sum(axis=1)).ravel().astype(np.float32)
+            inter = np.asarray((X @ X.T).todense(), dtype=np.float32)
+        except Exception:
+            X = np.zeros((n_users, item_dim), dtype=np.float32)
+            X[rows, cols] = 1.0
+            deg = X.sum(axis=1)
+            inter = X @ X.T
+        den = deg[:, None] + deg[None, :] - inter
+        sim = inter / np.maximum(den, 1e-9)
+        np.fill_diagonal(sim, -1.0)
+
+        k = int(min(self.max_neighbors, max(n_users - 1, 1)))
+        total = int(min(2 * k, max(n_users - 1, 1)))
+        first, second = {}, {}
+        n1 = n2 = isolated = 0
+        for gid in range(n_users):
+            row = sim[gid]
+            cand = np.argpartition(-row, total - 1)[:total]
+            cand = cand[np.argsort(-row[cand])]
+            cand = cand[row[cand] > 0]
+            f_ = [int(x) for x in cand[:k]]
+            s_ = [int(x) for x in cand[k:2 * k]]
+            first[gid] = f_
+            second[gid] = s_
+            n1 += len(f_)
+            n2 += len(s_)
+            if not f_:
+                isolated += 1
+
+        self.semantic_neighbors = []
+        for i in range(self.client_num):
+            d = {}
+            for uid in self.client_user_codes[i]:
+                gid = int(self.user_offset[i]) + uid
+                d[uid] = {'first': first.get(gid, []), 'second': second.get(gid, [])}
+            self.semantic_neighbors.append(d)
+
+        total_u = max(n_users, 1)
+        self.graph_stats = {
+            'avg_first': n1 / total_u,
+            'avg_second': n2 / total_u,
+            'isolated_ratio': isolated / total_u,
+            'num_buckets': 0,
+            'largest_bucket': 0,
+        }
+        self.logger.info(
+            f"Jaccard kNN graph (offline diagnostic only): avg 1-hop {n1 / total_u:.2f}, "
+            f"avg 2-hop {n2 / total_u:.2f}, isolated {isolated / total_u:.1%}")
+
     def build_code_cooccurrence_graph(self):
         """R2：按码级分层的用户-码二部图，共享前缀判语义邻居，并做多级跳转。
 
@@ -95,6 +169,9 @@ class CodeGraphMixin(object):
         """
         if getattr(self, 'graph_retrieval', 'prefix') == 'center':
             self._build_graph_by_center()
+            return
+        if getattr(self, 'graph_retrieval', 'prefix') == 'jaccard':
+            self._build_graph_by_jaccard()
             return
 
         gid_codes, buckets = {}, {}
